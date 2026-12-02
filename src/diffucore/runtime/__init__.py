@@ -361,7 +361,10 @@ class _GroupStreamer:
     The pinned CPU copy is the permanent home: :meth:`_onload` copies a group
     to the GPU on the side stream, overlapping the current group's compute, and
     :meth:`_offload` re-points each tensor at its CPU master and drops the GPU
-    copy. At most two groups are resident. With ``pin=False`` the master is
+    copy. The allocator reuses a dropped copy only after the compute stream
+    has run the kernels that read it, so :meth:`_onload` first waits for that;
+    otherwise a CPU running ahead of the GPU uploads each group into fresh
+    memory. At most two groups are resident. With ``pin=False`` the master is
     the tensor as loaded (a checkpoint mmap, any dtype), cast to ``dtype`` on
     the GPU; pageable copies don't overlap, but no RAM copy is made.
     """
@@ -374,6 +377,7 @@ class _GroupStreamer:
         self.n = len(groups)
         self.resident = [False] * self.n
         self.copy_done: list = [None] * self.n
+        self.freed: list = []         # compute-stream events, one per dropped group
         # Pinned masters, so the side-stream H2D copy is truly async.
         self.tensors = []
         for group in groups:
@@ -388,6 +392,9 @@ class _GroupStreamer:
     def _onload(self, gi):
         if self.resident[gi]:
             return
+        for ev in self.freed:
+            ev.synchronize()
+        self.freed.clear()
         if not self.pin:
             _readahead(master for _, master in self.tensors[gi])
         with torch.cuda.stream(self.stream):
@@ -407,6 +414,9 @@ class _GroupStreamer:
             # the compute stream's kernels that read it have run.
             t.data.record_stream(cur)
             t.data = master
+        ev = torch.cuda.Event()
+        ev.record(cur)
+        self.freed.append(ev)
         self.resident[gi] = False
         self.copy_done[gi] = None
 

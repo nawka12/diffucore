@@ -185,7 +185,8 @@ class ImageToImage(_Pipeline):
             x = z0 + noise * sigmas[0]
 
             x0 = self._sample(sampler, cfg, x, sigmas, policy, progress_callback,
-                              preview_callback, deepcache_interval)
+                              preview_callback, deepcache_interval,
+                              generator=generator if seed is not None else None)
             image, vae_decode_mode = self._decode(x0, policy, width, height)
             info = PipelineInfo(vae_decode_mode=vae_decode_mode)
             return (image, info) if return_info else image

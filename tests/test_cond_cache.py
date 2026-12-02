@@ -1,6 +1,7 @@
 """Conditioning cache: the LRU and its wiring into ``_Pipeline._encode_prompts``,
 with the encoder stubbed (keying, and SDXL's ``y`` rebuilt while context/pooled
-are cached). Anima/FLUX hits are covered in ``test_anima_pipeline.py``.
+are cached), and the encode running without autograd. Anima/FLUX hits are
+covered in ``test_anima_pipeline.py``.
 """
 
 from __future__ import annotations
@@ -86,3 +87,14 @@ def test_encode_prompts_no_cache_reencodes_each_call():
     pipe._encode_prompts("a cat", "blurry", 128, 128, _POLICY)
     pipe._encode_prompts("a cat", "blurry", 128, 128, _POLICY)
     assert len(calls) == 2
+
+
+def test_encode_prompts_returns_no_autograd_graph():
+    """A graph on the conditioning would hold the encoders' device weights
+    through sampling after staging parks them (~1.3 GB on SDXL)."""
+    pipe, _ = _stub_pipeline("sd15", ConditioningCache())
+    encoder = torch.nn.Linear(8, 8)
+    pipe._encode_conditioning = lambda p, n: {"ctx_c": encoder(torch.ones(1, 4, 8)),
+                                               "ctx_u": encoder(torch.zeros(1, 4, 8))}
+    cond, uncond = pipe._encode_prompts("a cat", "blurry", 128, 128, _POLICY)
+    assert cond["context"].grad_fn is None and uncond["context"].grad_fn is None
