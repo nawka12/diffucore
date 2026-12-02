@@ -2763,7 +2763,8 @@ def sample_sa_solver(
         return x
     s_in = x.new_ones([x.shape[0]])
     lambda_fn = lambda sigma: _half_log_snr(sigma, model_type)
-    sigmas = _offset_first_sigma_for_snr(sigmas, model_type, shift)
+    # fp32 coefficients: SDXL passes fp16 sigmas, which linalg.solve rejects.
+    sigmas = _offset_first_sigma_for_snr(sigmas.float(), model_type, shift)
     lambdas = lambda_fn(sigmas)
 
     if tau_func is None:
@@ -2803,7 +2804,8 @@ def sample_sa_solver(
                 tau_t, simple_order_2, True,
             )
             pred_mat = torch.stack(pred_list[-corrector_order_used:], dim=1)
-            corr_res = torch.tensordot(pred_mat, b_coeffs, dims=([1], [0]))
+            corr_res = torch.tensordot(pred_mat.float(), b_coeffs,
+                                       dims=([1], [0])).to(pred_mat.dtype)
             x = sigmas[i] / sigmas[i - 1] * (-(tau_t ** 2) * h).exp() * x + corr_res
             if tau_t > 0 and s_noise > 0:
                 x = x + noise
@@ -2822,7 +2824,8 @@ def sample_sa_solver(
                 tau_t, simple_order_2, False,
             )
             pred_mat = torch.stack(pred_list[-predictor_order_used:], dim=1)
-            pred_res = torch.tensordot(pred_mat, b_coeffs, dims=([1], [0]))
+            pred_res = torch.tensordot(pred_mat.float(), b_coeffs,
+                                       dims=([1], [0])).to(pred_mat.dtype)
             h = lambdas[i + 1] - lambdas[i]
             x_pred = sigmas[i + 1] / sigmas[i] * (-(tau_t ** 2) * h).exp() * x + pred_res
             if tau_t > 0 and s_noise > 0:

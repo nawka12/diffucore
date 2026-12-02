@@ -424,6 +424,20 @@ def test_sa_solver_registered_in_sampler_table():
     assert K.get_sampler("sa_solver") is K.sample_sa_solver
 
 
+@pytest.mark.parametrize("sampler", [K.sample_sa_solver, K.sample_sa_solver_pece])
+def test_sa_solver_runs_in_fp16(sampler):
+    # SDXL hands over fp16 sigmas and latents; linalg.solve rejects fp16 and
+    # tensordot rejects mixed dtypes.
+    target = torch.full((1, 4, 8, 8), 0.2, dtype=torch.float16)
+    sigmas = _ve_sigmas().half()
+    x_init = (torch.randn(1, 4, 8, 8) * sigmas[0].float()).half()
+    out = sampler(const_denoiser(target), x_init, sigmas,
+                  generator=torch.Generator().manual_seed(0), model_type="ve")
+    assert out.dtype == torch.float16
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out.float(), target.float(), atol=1e-3)
+
+
 # ── SECANT-ANNEAL ─────────────────────────────────────────────────────
 
 
