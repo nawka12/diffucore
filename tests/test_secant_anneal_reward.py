@@ -279,11 +279,11 @@ def test_pipeline_curvature_and_eta_max_reach_the_reward_sampler(monkeypatch):
     assert got["model_type"] == "flow" and "score_fn" in got and "info" in got
 
 
-def test_no_reward_fn_is_plain_secant_anneal_and_forecast_is_refused_only_with_one(monkeypatch):
+def test_no_reward_fn_is_plain_secant_anneal_and_forecast_runs_with_one(monkeypatch):
     bb, out, info = _gen(monkeypatch, NAME)
     _, out2, _ = _gen(monkeypatch, "secant_anneal")
     assert info.reward is None and torch.equal(out, out2)
     assert {hw for _, hw, _ in bb.calls} == {(16, 16)}
-    with pytest.raises(ValueError, match="forecast"):
-        _gen(monkeypatch, NAME, lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
+    _, out3, info3 = _gen(monkeypatch, NAME, lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
+    assert info3.reward["k"] == 6 and torch.isfinite(out3).all()
     _gen(monkeypatch, NAME, forecast_ratio=0.3, forecast_sigma=0.5)

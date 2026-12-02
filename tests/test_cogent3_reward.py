@@ -9,6 +9,7 @@ import torch
 
 from diffucore.sampling import samplers as K
 from diffucore.sampling import schedules as S
+from diffucore.sampling.ewma_forecasting import FlowForecaster
 
 # Frozen copy of sample_cogent3 from before it became a resumable stepper.
 def _cogent3_reference(
@@ -202,6 +203,24 @@ def test_winner_equals_that_particle_run_alone(j):
     assert info["pick"] == j and info["k"] == 6 and len(info["scores"]) == 6
     alone = _plain(model, x0, sigmas, kw, K.reward_particle_seed(seed, j))
     assert torch.equal(out, alone)
+
+
+@pytest.mark.parametrize("j", [0, 3])
+def test_winner_equals_that_particle_run_alone_with_the_ewma_forecast(j):
+    # Limit 1.0 also plans forecast steps inside the particle prefix.
+    model, x0, sigmas, kw = _reward_setup()
+
+    def forecast():
+        f = FlowForecaster(0.4, 1.0)
+        f.plan(sigmas)
+        return f
+    f, g = forecast(), forecast()
+    out = K.sample_cogent3_reward(f.wrap(model), x0.clone(), sigmas, k=6, score_fn=_scorer_for(j, 6),
+                                  generator=torch.Generator().manual_seed(1234),
+                                  particle_state=(f.snapshot, f.restore), **kw)
+    alone = _plain(g.wrap(model), x0, sigmas, kw, K.reward_particle_seed(1234, j))
+    assert torch.equal(out, alone)
+    assert f.used == g.used > 0
 
 
 def test_winner_equals_that_particle_run_alone_with_pump():
@@ -442,10 +461,12 @@ def test_progress_only_moves_forward_and_cancel_lands_within_a_particle(monkeypa
     assert len(bb.calls) == 3 * 2                      # three particle steps (cond + uncond each), not a whole particle
 
 
-def test_reward_is_refused_with_the_ewma_forecast_but_plain_cogent3_is_not(monkeypatch):
-    with pytest.raises(ValueError, match="forecast"):
-        _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
-    _gen(monkeypatch, "cogent3_reward", forecast_ratio=0.3, forecast_sigma=0.5)      # no reward_fn: plain
+def test_particle_zero_winner_with_the_ewma_forecast_matches_plain_cogent3(monkeypatch):
+    fc = dict(forecast_ratio=0.3, forecast_sigma=1.0)
+    _, plain, _ = _gen(monkeypatch, "cogent3", lowres_sigma=0.9, **fc)
+    vals = iter([10.0, 0, 0, 0, 0, 0])
+    _, out, info = _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([next(vals)]), **fc)
+    assert info.reward["pick"] == 0 and torch.equal(out, plain)
 
 
 def test_teacache_is_never_touched_by_particles_or_lookahead(monkeypatch):

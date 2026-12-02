@@ -151,8 +151,8 @@ def test_pipeline_without_reward_fn_is_plain_cogent3_pump_onset_with_its_band(mo
     assert info.reward is None and torch.equal(out, out2)
     assert [c[:2] for c in bb.calls] == [c[:2] for c in bb2.calls]
     assert (8, 8) in {hw for _, hw, _ in bb.calls}
-    with pytest.raises(ValueError, match="forecast"):
-        _gen(monkeypatch, NAME, lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
+    _, out3, info3 = _gen(monkeypatch, NAME, lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
+    assert info3.reward["k"] == 3 and torch.isfinite(out3).all()
 
 
 def test_pipeline_pump_and_gate_knobs_reach_the_sampler(monkeypatch):

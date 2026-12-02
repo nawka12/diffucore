@@ -1401,11 +1401,17 @@ def _best_of_k(
     new_state: Callable[[torch.Tensor], Any],
     steps: Callable[[Any, int, int, Optional[torch.Generator]], None],
     info: Optional[dict],
+    particle_state: Optional[tuple[Callable[[], Any], Callable[[Any], None]]] = None,
 ) -> torch.Tensor:
     """The best-of-``k`` driver of the reward samplers. ``steps(state, i_start, i_stop,
     generator)`` advances a ``new_state(x)`` in place; particle 0 uses ``generator``,
     particle ``j`` a fresh one seeded :func:`reward_particle_seed`. Every particle runs
-    steps ``0 .. i_score - 1`` and is scored; the best (lowest ``j`` on a tie) finishes."""
+    steps ``0 .. i_score - 1`` and is scored; the best (lowest ``j`` on a tie) finishes.
+    ``particle_state``, a ``(save, load)`` pair, carries state the denoiser keeps across
+    calls (the EWMA forecast): every particle starts from what ``save`` returned before
+    the first, and the winner resumes with its own."""
+    save, load = particle_state or (lambda: None, lambda state: None)
+    start, saved = save(), []
     if generator is not None:
         seed, device = generator.initial_seed(), generator.device
     else:
@@ -1415,8 +1421,10 @@ def _best_of_k(
     sigma_score = float(sigmas[i_score])
     states, scores = [], []
     for j in range(k):
+        load(start)
         state = new_state(x)
         steps(state, 0, i_score, gens[j])
+        saved.append(save())
         score = float(score_fn(state.x, sigma_score))
         states.append(state)
         scores.append(score if score == score else -math.inf)
@@ -1425,6 +1433,7 @@ def _best_of_k(
         info.update(k=k, pick=pick, scores=list(scores), score_step=i_score, score_sigma=sigma_score)
     winner = states[pick]
     del states
+    load(saved[pick])
     steps(winner, i_score, len(sigmas) - 1, gens[pick])
     return winner.x
 
@@ -1449,6 +1458,7 @@ def sample_cogent3_reward(
     shift: float = 1.0,
     gate_reduce: str = "all",
     info: Optional[dict] = None,
+    particle_state: Optional[tuple] = None,
 ) -> torch.Tensor:
     """COGENT3 with a best-of-``k`` pick of the layout.
 
@@ -1463,6 +1473,7 @@ def sample_cogent3_reward(
     ``callback`` fires for every step of every particle (its index is the step within
     that particle) and then for the winner's remaining steps. ``info``, if given, gets
     ``k``, ``pick``, ``scores``, ``score_step`` and ``score_sigma``.
+    ``particle_state`` is passed to :func:`_best_of_k`.
 
     """
     kw = dict(eta_max=eta_max, s_noise=s_noise, pump_strength=pump_strength, pump_end=pump_end,
@@ -1478,7 +1489,7 @@ def sample_cogent3_reward(
         x, sigmas, i_score, k, score_fn, generator, _Cogent3State,
         lambda state, i0, i1, gen: _cogent3_steps(
             model, state, sigmas, i0, i1, generator=gen, callback=callback, **kw),
-        info)
+        info, particle_state)
 
 
 def sample_secant_anneal_reward(
@@ -1497,9 +1508,10 @@ def sample_secant_anneal_reward(
     model_type: str = "flow",
     shift: float = 1.0,
     info: Optional[dict] = None,
+    particle_state: Optional[tuple] = None,
 ) -> torch.Tensor:
     """SECANT-ANNEAL with the best-of-``k`` layout pick of :func:`sample_cogent3_reward`:
-    same particles, seeding, scoring, tie rule, callback order and ``info``.
+    same particles, seeding, scoring, tie rule, callback order, ``info`` and ``particle_state``.
     ``score_fn=None`` or ``k <= 1`` is plain :func:`sample_secant_anneal`."""
     i_score = reward_score_index(sigmas, score_sigma) if len(sigmas) > 1 else None
     if score_fn is None or k <= 1 or i_score is None:
@@ -1513,7 +1525,7 @@ def sample_secant_anneal_reward(
         lambda state, i0, i1, gen: _secant_anneal_steps(
             model, state, sigmas, i0, i1, eta_max=eta_max, s_noise=s_noise, curvature=curvature,
             generator=gen, callback=callback),
-        info)
+        info, particle_state)
 
 
 # σ at and above which Anima's layout is decided (and where the half-res band runs).

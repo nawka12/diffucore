@@ -134,6 +134,17 @@ class EwmaForecaster(abc.ABC):
         self._steps = frozenset(c for j, c in enumerate(cand) if (j + 1) * budget // n > j * budget // n)
         self._pending = {i: sig[i] for i in self._steps}
 
+    def snapshot(self) -> tuple:
+        """The run state (average, unclaimed steps, count) for :meth:`restore`, so the
+        reward samplers can give each particle its own. The average is shared, not
+        copied: ``observe`` replaces it rather than updating it in place."""
+        return self._level, dict(self._pending), self._used
+
+    def restore(self, state: tuple) -> None:
+        """Return to a :meth:`snapshot`."""
+        self._level, pending, self._used = state
+        self._pending = dict(pending)
+
     def skips(self, i: int) -> bool:
         """Whether step ``i`` of a closed-form loop is forecast. Counts it when it is."""
         hit = i in self._steps and self._level is not None

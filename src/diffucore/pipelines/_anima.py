@@ -473,15 +473,12 @@ def anima_text_to_image(
     ``reward_fn`` (images ``[B, 3, H, W]`` in [-1, 1] to ``Tensor[B]``) switches the
     reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`) from their plain sampler to a
     best-of-k layout pick: it scores a half-res lookahead of each particle (see
-    :func:`_reward_score_fn`) and forces the half-res layout band. Not with the EWMA forecast, whose x0 average would mix particles.
+    :func:`_reward_score_fn`) and forces the half-res layout band. Each particle keeps its own EWMA forecast state.
     """
     if sampler not in _ANIMA_SAMPLERS:
         raise ValueError(f"Anima sampler must be one of {sorted(_ANIMA_SAMPLERS)}; got {sampler!r}")
     reward = reward_fn is not None and sampler in REWARD_SAMPLERS
     forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
-    if reward and forecast.enabled:
-        raise ValueError(f"{sampler} is incompatible with the EWMA forecast (its x0 average would "
-                         "mix the particles). Set forecast_ratio to 0 or pick another sampler.")
     if scheduler not in _ANIMA_SCHEDULERS:
         raise ValueError(f"Anima scheduler must be one of {_ANIMA_SCHEDULERS}; got {scheduler!r}")
     policy = model.policy
@@ -667,6 +664,7 @@ def anima_text_to_image(
                         kwargs["score_fn"] = _reward_score_fn(
                             model, reward_fn, cond_ctx, uncond_ctx, cfg_scale, cfg_lo, cfg_hi, sched_shift,
                             lambda: progress_callback(done[0], total) if progress_callback else None)
+                        kwargs["particle_state"] = (forecast.snapshot, forecast.restore)
                 with _step_progress(total, progress_callback, preview_callback) as on_step:
                     if "score_fn" in kwargs:
                         on_step = _counting(on_step, done)
