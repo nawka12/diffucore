@@ -61,6 +61,8 @@ src/diffucore/
                          the DPM++/ER-SDE family flow-aware in half-logSNR, SECANT
                          native σ-space (x0-secant multistep).
     denoiser.py          wraps a backbone: applies scalings + CFG.
+    ewma_forecasting.py  EWMA forecast of late-step x0 estimates (forecast_ratio),
+                         which skips the model on planned steps for every family.
   models/                nn.Module backbones, implemented from papers.
     clip_text.py         CLIP ViT-L/14 text encoder (SD1.5 + SDXL encoder 1).
     open_clip_text.py    OpenCLIP ViT-bigG/14 text encoder (SDXL encoder 2).
@@ -207,7 +209,9 @@ New work plugs in at the seams, without touching the loop:
 - A new **parameterization** = one `Scaling` subclass in `parameterization.py`
   (`EpsScaling`, `VScaling`, `FlowMatchingConstScaling`).
 - A new **architecture** = a backbone module in `models/` + a detector entry +
-  a `ModelSpec`. The loop and samplers are unaffected.
+  a `ModelSpec`, and its noise-level mapping in `ewma_forecasting.py`
+  (`FlowForecaster` for a rectified-flow σ, `UNetForecaster` for a VE σ). The
+  loop and samplers are unaffected.
 - **Adapters (LoRA/LoKr)** plug in *after* loading, not at a loop seam:
   `lora.py`'s `apply_lora` fuses the adapter's weight delta directly into the
   bundle's module weights (`W += multiplier·ΔW`). Because the fusion is in the

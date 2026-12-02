@@ -28,6 +28,7 @@ from PIL import Image
 from ..runtime import (fp32_accumulation, no_cudnn_autotune, perf_context, staged, vae_decode_safe,
                        vae_fallback_to_fp32)
 from ..sampling import (
+    EwmaForecaster,
     flow_matching_dynamic_shift,
     flow_matching_schedule,
     flow_table_schedule,
@@ -108,10 +109,10 @@ def _contexts(model: "ModelBundle", key, hit, feats, need_uncond: bool, device):
 
 def _sample(model: "ModelBundle", key, hit, feats, x: torch.Tensor, sigmas: torch.Tensor, *,
             sampler: str, sampler_kwargs: dict, cfg_scale: float, cfg_lo: float, cfg_hi: float,
-            cfg_normalization: float, need_uncond: bool, progress_callback, preview_callback,
+            cfg_normalization: float, need_uncond: bool, progress_callback, preview_callback, forecast: EwmaForecaster,
             mask_lat: torch.Tensor | None = None, z0: torch.Tensor | None = None) -> torch.Tensor:
-    """Integrate ``x`` down ``sigmas``. With ``mask_lat`` (1 = repaint) the keep
-    region of each x0 estimate is pinned to ``z0``."""
+    """Integrate ``x`` down ``sigmas``, forecasting the steps ``forecast`` plans. With
+    ``mask_lat`` (1 = repaint) the keep region of each x0 estimate is pinned to ``z0``."""
     policy = model.policy
     device = policy.device
     backbone = model.backbone
@@ -131,9 +132,16 @@ def _sample(model: "ModelBundle", key, hit, feats, x: torch.Tensor, sigmas: torc
             v = guided
         return v
 
-    def denoise(x_in, sigma_b):
+    def predict_x0(x_in, sigma_b):
         """CONST x0 estimate ``x - sigma * v`` in fp32."""
-        x0 = x_in.float() - sigma_b.float().view(-1, 1, 1, 1) * velocity(x_in, sigma_b)
+        return x_in.float() - sigma_b.float().view(-1, 1, 1, 1) * velocity(x_in, sigma_b)
+
+    forecast.plan(sigmas)
+    # The forecast stands in for the model's x0, so the keep region is pinned after it.
+    forecast_x0 = forecast.wrap(predict_x0)
+
+    def denoise(x_in, sigma_b):
+        x0 = forecast_x0(x_in, sigma_b)
         if mask_lat is not None:
             x0 = x0 * mask_lat + z0 * (1.0 - mask_lat)
         return x0
@@ -145,12 +153,17 @@ def _sample(model: "ModelBundle", key, hit, feats, x: torch.Tensor, sigmas: torc
             if sampler == "euler" and mask_lat is None:
                 for i in range(total):
                     sigma, sigma_next = sigmas[i], sigmas[i + 1]
-                    v = velocity(x, sigma)
-                    denoised = x - sigma * v
+                    if forecast.skips(i):
+                        v, denoised = forecast.velocity(x, sigma), forecast.level
+                    else:
+                        v = velocity(x, sigma)
+                        denoised = x - sigma * v
+                        forecast.observe(denoised)
                     x = x + (sigma_next - sigma) * v
                     on_step(i, sigma, x, denoised)
             else:
                 x = get_sampler(sampler)(denoise, x, sigmas, callback=on_step, **sampler_kwargs)
+    forecast.report()
     return x
 
 
@@ -192,6 +205,8 @@ def zimage_text_to_image(
     bm_weight: float = 0.5,
     bm_alpha1: float = 0.8, bm_beta1: float = 2.0,
     bm_alpha2: float = 3.0, bm_beta2: float = 0.7,
+    forecast_ratio: float = 0.0,
+    forecast_sigma: float = 0.75,
     noise: torch.Tensor | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
@@ -199,7 +214,10 @@ def zimage_text_to_image(
 ):
     """Drive Z-Image text-to-image. ``steps``/``cfg_scale`` default to the
     variant's (Turbo 8 / 1.0, Base 50 / 5.0; CFG 1 runs no uncond forward).
-    ``noise`` overrides the seeded initial latent ``(1, 16, H/8, W/8)``."""
+    ``noise`` overrides the seeded initial latent ``(1, 16, H/8, W/8)``.
+    ``forecast_ratio`` > 0 skips the model on that share of the steps below σ
+    ``forecast_sigma``, using an EWMA of earlier x0 estimates instead (see
+    :class:`~diffucore.sampling.EwmaForecaster`)."""
     if sampler not in _ZIMAGE_SAMPLERS:
         raise ValueError(f"Z-Image sampler must be one of {sorted(_ZIMAGE_SAMPLERS)}; got {sampler!r}")
     if scheduler not in _ZIMAGE_SCHEDULERS:
@@ -207,6 +225,7 @@ def zimage_text_to_image(
     if width % 16 or height % 16:
         raise ValueError(f"width/height must be divisible by 16; got {width}x{height}")
     variant, steps, cfg_scale = _variant_defaults(model, steps, cfg_scale)
+    forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
     policy = model.policy
     device = policy.device
 
@@ -230,7 +249,7 @@ def zimage_text_to_image(
                     sampler_kwargs=_sampler_kwargs(sampler, gen, sched_shift, curvature, eta_max, gate_reduce),
                     cfg_scale=cfg_scale, cfg_lo=cfg_lo, cfg_hi=cfg_hi, cfg_normalization=cfg_normalization,
                     need_uncond=need_uncond, progress_callback=progress_callback,
-                    preview_callback=preview_callback)
+                    preview_callback=preview_callback, forecast=forecast)
         image, decode_mode = _decode(model, x)
         info = PipelineInfo(vae_decode_mode=decode_mode)
         return (image, info) if return_info else image
@@ -279,6 +298,8 @@ def zimage_img2img(
     bm_weight: float = 0.5,
     bm_alpha1: float = 0.8, bm_beta1: float = 2.0,
     bm_alpha2: float = 3.0, bm_beta2: float = 0.7,
+    forecast_ratio: float = 0.0,
+    forecast_sigma: float = 0.75,
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
     return_info: bool = False,
@@ -288,7 +309,8 @@ def zimage_img2img(
     built for ``steps / strength`` steps and its last ``steps`` run), the
     strength-noised start ``(1-sigma)*z0 + sigma*eps``, the keep region pinned at
     each x0 estimate and its original pixels composited back after decode.
-    Unknown sampler / scheduler names fall back to ``euler`` / ``zimage``."""
+    Unknown sampler / scheduler names fall back to ``euler`` / ``zimage``.
+    ``forecast_ratio`` and ``forecast_sigma`` as in :func:`zimage_text_to_image`."""
     if sampler not in _ZIMAGE_SAMPLERS:
         sampler = "euler"
     if scheduler not in _ZIMAGE_SCHEDULERS:
@@ -298,6 +320,7 @@ def zimage_img2img(
     if width % 16 or height % 16:
         raise ValueError(f"width/height must be divisible by 16; got {width}x{height}")
     variant, steps, cfg_scale = _variant_defaults(model, steps, cfg_scale)
+    forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
     policy = model.policy
     device = policy.device
 
@@ -327,7 +350,7 @@ def zimage_img2img(
                     sampler_kwargs=_sampler_kwargs(sampler, gen, sched_shift, curvature, eta_max, gate_reduce),
                     cfg_scale=cfg_scale, cfg_lo=cfg_lo, cfg_hi=cfg_hi, cfg_normalization=cfg_normalization,
                     need_uncond=need_uncond, progress_callback=progress_callback,
-                    preview_callback=preview_callback, mask_lat=mask_lat, z0=z0)
+                    preview_callback=preview_callback, forecast=forecast, mask_lat=mask_lat, z0=z0)
         image, decode_mode = _decode(model, x)
         if mask_image is not None:
             keep = np.asarray(mask_image.convert("L").resize((width, height), Image.NEAREST)) < 128

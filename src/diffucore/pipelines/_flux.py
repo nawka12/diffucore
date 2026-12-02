@@ -22,6 +22,7 @@ from PIL import Image
 from ..runtime import no_cudnn_autotune, perf_context, staged, vae_decode_safe, vae_fallback_to_fp32
 from ._base import PipelineInfo, _step_progress, preprocess_image
 from ..sampling import (
+    EwmaForecaster,
     flow_matching_schedule,
     flow_table_schedule,
     get_sampler,
@@ -229,6 +230,8 @@ def flux_text_to_image(
     sampler: str = "euler",
     scheduler: str = "flux",
     reference_images: "list[Image.Image] | None" = None,
+    forecast_ratio: float = 0.0,
+    forecast_sigma: float = 0.75,
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
     return_info: bool = False,
@@ -245,6 +248,10 @@ def flux_text_to_image(
     tokens every step (T-axis ids 10, 20, ...); only the noisy tokens are
     updated. ``width``/``height`` default to the first reference's processed
     size, else 1024.
+
+    ``forecast_ratio`` > 0 skips the model on that share of the steps below σ
+    ``forecast_sigma``, using an EWMA of earlier x0 estimates (in token space)
+    instead (see :class:`~diffucore.sampling.EwmaForecaster`).
     """
     if sampler not in _FLUX_SAMPLERS:
         raise ValueError(f"FLUX sampler must be one of {sorted(_FLUX_SAMPLERS)}; got {sampler!r}")
@@ -258,6 +265,7 @@ def flux_text_to_image(
 
     if scheduler == "flux2" and arch != "flux2":
         raise ValueError('scheduler "flux2" is only valid for FLUX.2 models')
+    forecast = EwmaForecaster.for_architecture(arch, forecast_ratio, forecast_sigma)
     if reference_images is not None and len(reference_images) == 0:
         reference_images = None
     if reference_images is not None:
@@ -316,6 +324,7 @@ def flux_text_to_image(
             sigmas = flow_matching_schedule(steps, shift=shift, device=device, dtype=torch.float32)
         else:
             sigmas = flow_table_schedule(scheduler, eff_shift, steps, device=device, dtype=torch.float32)
+        forecast.plan(sigmas)
 
         ref_tokens = ref_ids = None
         if reference_images is not None:
@@ -348,7 +357,13 @@ def flux_text_to_image(
                 with _step_progress(total, progress_callback) as on_step:
                     for i in range(total):
                         sigma, sigma_next = sigmas[i], sigmas[i + 1]
-                        v = velocity(x, sigma.item())
+                        if forecast.skips(i):
+                            v = forecast.velocity(x, sigma)
+                        else:
+                            v = velocity(x, sigma.item())
+                            # Euler needs only v; x0 = x − σ·v is formed for the forecast alone.
+                            if forecast.enabled:
+                                forecast.observe(x - sigma.to(dtype) * v)
                         x = x + (sigma_next - sigma).to(dtype) * v
                         on_step(i, sigma, x, None)
             else:
@@ -358,6 +373,7 @@ def flux_text_to_image(
                     sig = sigma_b.float().view(-1, 1, 1)
                     return x_in.float() - sig * v.float()
 
+                denoise = forecast.wrap(denoise)
                 kwargs = {}
                 if sampler in _FLOW_AWARE_SAMPLERS:
                     kwargs = dict(generator=gen, model_type="flow", shift=eff_shift)
@@ -367,6 +383,7 @@ def flux_text_to_image(
                     kwargs.setdefault("generator", gen)
                 with _step_progress(len(sigmas) - 1, progress_callback) as on_step:
                     x = get_sampler(sampler)(denoise, x.float(), sigmas, callback=on_step, **kwargs)
+        forecast.report()
 
         x = _unpatchify(x.to(dtype), h_lat, w_lat, patch)
 
@@ -402,6 +419,8 @@ def flux_img2img(
     seed: int | None = None,
     sampler: str = "euler",
     scheduler: str = "flux",
+    forecast_ratio: float = 0.0,
+    forecast_sigma: float = 0.75,
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
     return_info: bool = False,
@@ -413,6 +432,7 @@ def flux_img2img(
     ``negative_prompt`` is ignored. For inpaint the keep region is pinned to
     ``z0`` at the x0 estimate each step and the original pixels are composited
     back. SD-style sampler/scheduler names fall back to ``euler`` / ``flux``.
+    ``forecast_ratio`` and ``forecast_sigma`` as in :func:`flux_text_to_image`.
     """
     if sampler not in _FLUX_SAMPLERS:
         sampler = "euler"
@@ -423,6 +443,7 @@ def flux_img2img(
     del negative_prompt  # guidance-distilled: no CFG pass
     arch = model.spec.architecture
     geom = _geom(arch)
+    forecast = EwmaForecaster.for_architecture(arch, forecast_ratio, forecast_sigma)
     policy = model.policy
     device, dtype = policy.device, policy.compute_dtype
 
@@ -474,6 +495,7 @@ def flux_img2img(
         else:
             sigmas = flow_table_schedule(scheduler, eff_shift, sched_steps, device=device, dtype=torch.float32)
         sigmas = sigmas[-(steps + 1):]
+        forecast.plan(sigmas)
 
         # 3. encode init → DiT-space z0 and the strength-noised start. FLUX.2
         # folds the 32-ch latent into 128-ch and normalises (the inverse of the
@@ -519,10 +541,16 @@ def flux_img2img(
         # 4. integrate through a CONST x0 closure (keep region pinned for inpaint).
         backbone = model.backbone
         with torch.no_grad(), staged([backbone], device, policy.offload_unet):
-            def denoise(x_in, sigma_b):
+            def predict_x0(x_in, sigma_b):
                 v = velocity(x_in.to(dtype), sigma_b.flatten()[0])
                 sig = sigma_b.float().view(-1, 1, 1)
-                x0 = x_in.float() - sig * v.float()
+                return x_in.float() - sig * v.float()
+
+            # The forecast stands in for the model's x0, so the keep region is pinned after it.
+            forecast_x0 = forecast.wrap(predict_x0)
+
+            def denoise(x_in, sigma_b):
+                x0 = forecast_x0(x_in, sigma_b)
                 if mask_lat is not None:
                     x0_chw = _unpatchify(x0, h_lat, w_lat, patch)
                     x0_chw = x0_chw * mask_lat + z0_f * (1.0 - mask_lat)
@@ -538,6 +566,7 @@ def flux_img2img(
                 kwargs.setdefault("generator", gen)
             with _step_progress(len(sigmas) - 1, progress_callback) as on_step:
                 x = get_sampler(sampler)(denoise, x.float(), sigmas, callback=on_step, **kwargs)
+        forecast.report()
 
         x = _unpatchify(x.to(dtype), h_lat, w_lat, patch)
 

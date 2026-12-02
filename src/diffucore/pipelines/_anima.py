@@ -26,6 +26,7 @@ from ..runtime import (fp32_accumulation, no_cudnn_autotune, perf_context, stage
                        vae_fallback_to_fp32)
 from ._base import PipelineInfo, _step_progress, img2img_start, preprocess_image
 from ..sampling import (
+    EwmaForecaster,
     append_zero,
     calibrate_oss_schedule,
     flow_matching_schedule,
@@ -287,61 +288,6 @@ def _anima_fdg(fdg_low: float) -> float:
     return fdg_low
 
 
-class _Forecast:
-    """EWMA forecast of x0 (galpt/infinity-diffusion, sampler/milstein-ewma): on a planned
-    share of the low-noise steps the model is skipped and the running average of the x0
-    estimates it produced earlier stands in for it. The plan is fixed up front: of the steps
-    1..n-2 with σ < ``sigma_limit``, ``int(ratio * n)`` are picked, spread evenly."""
-
-    BETA = 0.8
-
-    def __init__(self, sigmas, ratio: float, sigma_limit: float):
-        sig = [float(s) for s in sigmas]
-        self.total = len(sig) - 1
-        cand = [i for i in range(1, self.total - 1) if sig[i] < sigma_limit]
-        n = len(cand)
-        budget = min(int(ratio * self.total), n)
-        self.steps = frozenset(c for j, c in enumerate(cand)
-                               if n and (j + 1) * budget // n > j * budget // n)
-        self._pending = {i: sig[i] for i in self.steps}
-        self.level = None
-        self.used = 0
-
-    def observe(self, x0: torch.Tensor) -> None:
-        x0 = x0.float()
-        self.level = x0.clone() if self.level is None else self.BETA * x0 + (1.0 - self.BETA) * self.level
-
-    def step(self, i: int) -> bool:
-        """Closed-form loop: is step ``i`` forecast?"""
-        hit = i in self.steps and self.level is not None
-        self.used += hit
-        return hit
-
-    def take(self, sigma: float) -> bool:
-        """Registry samplers: is this model call the first one at a planned step's σ?"""
-        if self.level is None:
-            return False
-        for i, s in self._pending.items():
-            if abs(s - sigma) <= 1e-5 * s:
-                del self._pending[i]
-                self.used += 1
-                return True
-        return False
-
-    def report(self) -> None:
-        print(f"[forecast] {self.used}/{self.total} steps forecast", flush=True)
-
-
-def _anima_forecast(sigmas, ratio: float, sigma_limit: float) -> "_Forecast | None":
-    """The forecast plan for ``sigmas``, or None when off (``ratio`` 0)."""
-    ratio, sigma_limit = float(ratio or 0.0), float(sigma_limit)
-    if not 0.0 <= ratio < 1.0:
-        raise ValueError(f"forecast_ratio must be in [0, 1); got {ratio}")
-    if not 0.0 < sigma_limit <= 1.0:
-        raise ValueError(f"forecast_sigma must be in (0, 1]; got {sigma_limit}")
-    return _Forecast(sigmas, ratio, sigma_limit) if ratio > 0 else None
-
-
 _REWARD_LOOKAHEAD_EVALS = 6
 
 
@@ -521,8 +467,8 @@ def anima_text_to_image(
     Not with CUDA Graphs or torch.compile.
 
     ``forecast_ratio`` > 0 skips the model on that share of the steps below σ ``forecast_sigma``
-    and feeds the sampler an EWMA of earlier x0 estimates instead (see :class:`_Forecast`);
-    it changes the image for a given seed.
+    and feeds the sampler an EWMA of earlier x0 estimates instead (see
+    :class:`~diffucore.sampling.EwmaForecaster`); it changes the image for a given seed.
 
     ``reward_fn`` (images ``[B, 3, H, W]`` in [-1, 1] to ``Tensor[B]``) switches the
     reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`) from their plain sampler to a
@@ -532,7 +478,8 @@ def anima_text_to_image(
     if sampler not in _ANIMA_SAMPLERS:
         raise ValueError(f"Anima sampler must be one of {sorted(_ANIMA_SAMPLERS)}; got {sampler!r}")
     reward = reward_fn is not None and sampler in REWARD_SAMPLERS
-    if reward and float(forecast_ratio or 0.0) > 0:
+    forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
+    if reward and forecast.enabled:
         raise ValueError(f"{sampler} is incompatible with the EWMA forecast (its x0 average would "
                          "mix the particles). Set forecast_ratio to 0 or pick another sampler.")
     if scheduler not in _ANIMA_SCHEDULERS:
@@ -602,7 +549,7 @@ def anima_text_to_image(
         # CFG only while σ in (lo, hi]. (0, 1) = always.
         cfg_lo, cfg_hi = guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
         skip_lo, skip_hi = slg_window_bounds(sigmas, slg_start, slg_stop)
-        forecast = _anima_forecast(sigmas, forecast_ratio, forecast_sigma)
+        forecast.plan(sigmas)
 
         # 4. integrate the rectified-flow ODE/SDE
         backbone = model.backbone
@@ -638,8 +585,8 @@ def anima_text_to_image(
                         x_5d = x.unsqueeze(2)                     # (B, C, 1, H, W)
                         t = torch.full((1,), sigma.item(), device=device, dtype=dtype)
 
-                        if forecast is not None and forecast.step(i):
-                            v = ((x.float() - forecast.level) / sigma).to(dtype)
+                        if forecast.skips(i):
+                            v = forecast.velocity(x, sigma)
                             denoised = forecast.level.to(dtype)
                         else:
                             share = _slg_share(slg_layers, float(sigma), skip_lo, skip_hi)
@@ -663,16 +610,13 @@ def anima_text_to_image(
                             # CONST flow: denoised = x − σ·v; the Euler step
                             # x + (σ_next − σ)·v is exact for a constant x0.
                             denoised = x - sigma.to(dtype) * v
-                            if forecast is not None:
-                                forecast.observe(denoised)
+                            forecast.observe(denoised)
                         x = x + (sigma_next - sigma).to(dtype) * v
                         on_step(i, sigma, x, denoised)
             else:  # registry samplers: CONST x0 estimate, fp32 solver math like ComfyUI
                 def denoise(x_in, sigma_b):
                     """``model(x, σ) -> x0``: CFG velocity, returned as the CONST
                     x0 estimate ``x − σ·v`` in fp32."""
-                    if forecast is not None and forecast.take(float(sigma_b.max())):
-                        return forecast.level.clone()
                     x_5d = x_in.to(dtype).unsqueeze(2)
                     t = sigma_b.to(dtype)
                     share = _slg_share(slg_layers, float(sigma_b.max()), skip_lo, skip_hi)
@@ -690,11 +634,9 @@ def anima_text_to_image(
                         v_skip = run(x_5d, t, cond_ctx, skip_layers=slg_layers, **share).squeeze(2)
                         v = (v if cfg_scale != 1.0 else v_skip) + slg_scale * (v_cond - v_skip)
                     sig = sigma_b.float().view(-1, 1, 1, 1)
-                    x0 = x_in.float() - sig * v.float()
-                    if forecast is not None:
-                        forecast.observe(x0)
-                    return x0
+                    return x_in.float() - sig * v.float()
 
+                denoise = forecast.wrap(denoise)
                 kwargs = {}
                 if sampler in _FLOW_AWARE_SAMPLERS:
                     kwargs = dict(generator=gen, model_type="flow", shift=sched_shift)
@@ -731,8 +673,7 @@ def anima_text_to_image(
                     x = get_sampler(sampler)(denoise, x.float(), sigmas, callback=on_step, **kwargs)
 
         _report_teacache(tc_cond, tc_uncond)
-        if forecast is not None:
-            forecast.report()
+        forecast.report()
 
         # 5. process_out then decode, tiled when requested or when free VRAM
         # can't host an untiled decode.
@@ -812,6 +753,7 @@ def anima_img2img(
     uncond_skip = _anima_uncond_skip(model, uncond_skip_layers, teacache_thresh)
     lowres_sigma = _anima_lowres(model, _onset_lowres_sigma(sampler, lowres_sigma))
     fdg_low = _anima_fdg(fdg_low)
+    forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
     policy = model.policy
     device, dtype = policy.device, policy.compute_dtype
 
@@ -879,7 +821,7 @@ def anima_img2img(
         # Guidance interval over the sliced schedule. (0, 1) = always.
         cfg_lo, cfg_hi = guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
         skip_lo, skip_hi = slg_window_bounds(sigmas, slg_start, slg_stop)
-        forecast = _anima_forecast(sigmas, forecast_ratio, forecast_sigma)
+        forecast.plan(sigmas)
 
         # 4. integrate against a CONST x0 closure (keep region pinned for inpaint)
         backbone = model.backbone
@@ -902,30 +844,31 @@ def anima_img2img(
                 cond_ctx = cached_ctx["cond_ctx"].to(device)
                 uncond_ctx = cached_ctx["uncond_ctx"].to(device)
 
-            def denoise(x_in, sigma_b):
-                if forecast is not None and forecast.take(float(sigma_b.max())):
-                    x0 = forecast.level.clone()
+            def predict_x0(x_in, sigma_b):
+                x_5d = x_in.to(dtype).unsqueeze(2)
+                t = sigma_b.to(dtype)
+                share = _slg_share(slg_layers, float(sigma_b.max()), skip_lo, skip_hi)
+                v_cond = run(x_5d, t, cond_ctx, teacache=tc_cond, **share).squeeze(2)
+                if cfg_scale == 1.0 or not (cfg_lo < float(sigma_b.max()) <= cfg_hi):
+                    v = v_cond
                 else:
-                    x_5d = x_in.to(dtype).unsqueeze(2)
-                    t = sigma_b.to(dtype)
-                    share = _slg_share(slg_layers, float(sigma_b.max()), skip_lo, skip_hi)
-                    v_cond = run(x_5d, t, cond_ctx, teacache=tc_cond, **share).squeeze(2)
-                    if cfg_scale == 1.0 or not (cfg_lo < float(sigma_b.max()) <= cfg_hi):
-                        v = v_cond
-                    else:
-                        if policy.cuda_graphs:  # the uncond replay overwrites v_cond's buffer
-                            v_cond = v_cond.clone()
-                        v_uncond = run(x_5d, t, uncond_ctx, teacache=tc_uncond,
-                                            **_uncond_skip(uncond_skip, float(sigma_b.max()), skip_lo, skip_hi)).squeeze(2)
-                        _note_follow_miss(tc_cond, tc_uncond)
-                        v = _cfg_combine(v_cond, v_uncond, cfg_scale, fdg_low, float(sigma_b.max()))
-                    if share:
-                        v_skip = run(x_5d, t, cond_ctx, skip_layers=slg_layers, **share).squeeze(2)
-                        v = (v if cfg_scale != 1.0 else v_skip) + slg_scale * (v_cond - v_skip)
-                    sig = sigma_b.float().view(-1, 1, 1, 1)
-                    x0 = x_in.float() - sig * v.float()
-                    if forecast is not None:
-                        forecast.observe(x0)
+                    if policy.cuda_graphs:  # the uncond replay overwrites v_cond's buffer
+                        v_cond = v_cond.clone()
+                    v_uncond = run(x_5d, t, uncond_ctx, teacache=tc_uncond,
+                                        **_uncond_skip(uncond_skip, float(sigma_b.max()), skip_lo, skip_hi)).squeeze(2)
+                    _note_follow_miss(tc_cond, tc_uncond)
+                    v = _cfg_combine(v_cond, v_uncond, cfg_scale, fdg_low, float(sigma_b.max()))
+                if share:
+                    v_skip = run(x_5d, t, cond_ctx, skip_layers=slg_layers, **share).squeeze(2)
+                    v = (v if cfg_scale != 1.0 else v_skip) + slg_scale * (v_cond - v_skip)
+                sig = sigma_b.float().view(-1, 1, 1, 1)
+                return x_in.float() - sig * v.float()
+
+            # The forecast stands in for the model's x0, so the keep region is pinned after it.
+            forecast_x0 = forecast.wrap(predict_x0)
+
+            def denoise(x_in, sigma_b):
+                x0 = forecast_x0(x_in, sigma_b)
                 if mask_lat is not None:
                     x0 = x0 * mask_lat + z0_f * (1.0 - mask_lat)
                 return x0
@@ -953,8 +896,7 @@ def anima_img2img(
                 x = get_sampler(sampler)(denoise, x.float(), sigmas, callback=on_step, **kwargs)
 
         _report_teacache(tc_cond, tc_uncond)
-        if forecast is not None:
-            forecast.report()
+        forecast.report()
 
         # 5. decode
         with torch.no_grad(), staged([model.vae], device, policy.offload_idle):

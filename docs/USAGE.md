@@ -131,7 +131,8 @@ image = TextToImage(model)(
   `cogent3_pump_rate_reward` (Anima) is `cogent3_pump_rate` with the same best-of-6 layout pick (`sample_cogent3_reward` with the `cogent3_pump_rate` pump; without `reward_fn` it is plain `cogent3_pump_rate`).
   `lowres_calibrated` (Anima, default False): half-res calls condition the DiT on a calibrated σ (NoiseShift-style table, `_lowres_cond_sigma`) instead of the pooled σ'. No effect while the half-res band is off.
   `fdg_low` (Anima, 1 = off) scales the coarse part of the CFG delta by that factor below σ 0.90 (frequency-decoupled guidance); fine detail keeps the full CFG scale.
-  `forecast_ratio` (Anima, 0 = off) skips the model on that share of the steps below σ `forecast_sigma` (default 0.75) and uses an EWMA (β 0.8) of the earlier x0 estimates instead; the plan is spread evenly over the eligible steps and the first and last step always run. Changes the image for a given seed.
+  `forecast_ratio` (all families, txt2img, img2img and inpaint; 0 = off) skips the model on that share of the steps below the noise level `forecast_sigma` (default 0.75) and uses an EWMA (β 0.8) of the earlier x0 estimates instead; the plan is spread evenly over the eligible steps and the first and last step always run. On inpaint the keep region is still pinned on a forecast step. Changes the image for a given seed.
+  `forecast_sigma` is a flow-equivalent noise level in (0, 1], so one value means the same point of the trajectory on every family. The flow models (Anima, FLUX, Krea 2, MOSS-Image, Z-Image) compare it with σ directly, and SD/SDXL with σ/(1+σ). An SD/SDXL σ limit is therefore `s/(1-s)`, so the default 0.75 is σ 3.0. Shifted flow schedules spend most of their steps above 0.75. FLUX.2 klein forecasts none of its 4 default steps and 1 of 12 at 12 steps, so these need a higher `forecast_sigma` to see a speedup. The measured 1.6x is for SDXL. See `diffucore.sampling.EwmaForecaster`.
 
 ### Anima (DiT)
 

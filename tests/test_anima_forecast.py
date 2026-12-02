@@ -11,15 +11,21 @@ from PIL import Image
 from torch import nn
 
 from diffucore.pipelines import _anima
-from diffucore.pipelines._anima import _Forecast, _anima_forecast, anima_img2img, anima_text_to_image
+from diffucore.pipelines._anima import anima_img2img, anima_text_to_image
 from diffucore.runtime import ConditioningCache, DevicePolicy
-from diffucore.sampling import flow_matching_schedule
+from diffucore.sampling import EwmaForecaster, FlowForecaster, flow_matching_schedule
 
 BETA = 0.8
 
 
+def _forecast(sigmas, ratio, limit=0.75):
+    f = EwmaForecaster.for_architecture("anima", ratio, limit)
+    f.plan(sigmas)
+    return f
+
+
 def _plan(sigmas, ratio, limit=0.75):
-    steps = _Forecast(sigmas, ratio, limit).steps
+    steps = _forecast(sigmas, ratio, limit).steps
     return "".join("F" if i in steps else "M" for i in range(len(sigmas) - 1))
 
 
@@ -38,25 +44,37 @@ def test_plan_never_touches_the_first_or_last_step_and_clamps_the_budget():
     assert _plan(torch.linspace(1.0, 0.0, 11), 0.4, limit=1.0).count("F") == 4   # strict: sigma 1.0 is not below 1.0
 
 
-def test_off_returns_no_plan_and_bad_values_are_refused():
-    assert _anima_forecast(torch.linspace(0.7, 0.0, 11), 0.0, 0.75) is None
-    assert _anima_forecast(torch.linspace(0.7, 0.0, 11), 0.4, 0.75) is not None
+def test_off_plans_nothing_and_bad_values_are_refused():
+    off = _forecast(torch.linspace(0.7, 0.0, 11), 0.0)
+    assert isinstance(off, FlowForecaster) and not off.enabled and not off.steps
+    assert _forecast(torch.linspace(0.7, 0.0, 11), 0.4).steps
     for ratio, limit in ((-0.1, 0.75), (1.0, 0.75), (0.4, 0.0), (0.4, 1.5)):
         with pytest.raises(ValueError, match="forecast_"):
-            _anima_forecast(torch.linspace(0.7, 0.0, 11), ratio, limit)
+            _forecast(torch.linspace(0.7, 0.0, 11), ratio, limit)
 
 
 def test_ewma_level_and_registry_matching():
-    f = _Forecast(torch.linspace(0.7, 0.0, 11), 0.4, 0.75)          # forecast steps 2, 4, 6, 8
-    assert not f.take(float(torch.linspace(0.7, 0.0, 11)[2]))       # nothing observed yet
+    sigmas = torch.linspace(0.7, 0.0, 11)
+    f = _forecast(sigmas, 0.4)                                      # forecast steps 2, 4, 6, 8
     a, b = torch.ones(2, 2), torch.full((2, 2), 3.0)
-    f.observe(a)
-    f.observe(b)
-    assert torch.allclose(f.level, BETA * b + (1 - BETA) * a)
-    sigma = float(torch.linspace(0.7, 0.0, 11)[4])
-    assert not f.take(0.5 * sigma)                                  # an off-schedule σ calls the model
-    assert f.take(sigma * (1 + 1e-7)) and not f.take(sigma)         # first call at a planned σ only
-    assert f.used == 1
+    outputs, calls = iter([a, b, a, a]), []
+
+    def model(x, sigma):
+        calls.append(float(sigma))
+        return next(outputs)
+
+    denoise = f.wrap(model)
+    denoise(a, sigmas[2:3])                                         # nothing observed yet, so the model runs
+    denoise(a, sigmas[1:2])
+    assert len(calls) == 2 and torch.allclose(f.level, BETA * b + (1 - BETA) * a)
+    sigma = sigmas[4:5]
+    denoise(a, 0.5 * sigma)                                         # an off-schedule σ calls the model
+    assert len(calls) == 3
+    level = f.level
+    out = denoise(a, sigma * (1 + 1e-7))                            # first call at a planned σ only
+    assert len(calls) == 3 and torch.equal(out, level) and out is not level
+    denoise(a, sigma)
+    assert len(calls) == 4 and f.used == 1
 
 
 class _Backbone(nn.Module):

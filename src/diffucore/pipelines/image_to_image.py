@@ -10,6 +10,7 @@ import torch
 from PIL import Image
 
 from ..runtime import perf_context
+from ..sampling import EwmaForecaster
 # ``img2img_start`` / ``preprocess_image`` live in ``._base`` (shared with inpaint);
 # re-exported here so they stay importable from this module.
 from ._base import PipelineInfo, _Pipeline, img2img_start, preprocess_image  # noqa: F401
@@ -110,6 +111,7 @@ class ImageToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback, preview_callback=preview_callback,
                 return_info=return_info,
             )
@@ -128,6 +130,7 @@ class ImageToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback, preview_callback=preview_callback,
                 return_info=return_info,
             )
@@ -144,6 +147,7 @@ class ImageToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback, preview_callback=preview_callback,
                 return_info=return_info,
             )
@@ -156,10 +160,12 @@ class ImageToImage(_Pipeline):
                 width=width or self.model.spec.image_size,
                 height=height or self.model.spec.image_size,
                 sampler=sampler, scheduler=scheduler, seed=seed,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback, preview_callback=preview_callback,
                 return_info=return_info,
             )
         model = self.model
+        forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
         policy = self._policy()
         device, compute_dtype = policy.device, policy.compute_dtype
         if width is None:
@@ -175,7 +181,7 @@ class ImageToImage(_Pipeline):
             # Denoiser built after the strength slice so the guidance-interval
             # fractions span the steps that actually run.
             cfg = self._denoiser(cond, uncond, cfg_scale, cfg_rescale, sigmas=sigmas,
-                                 cfg_interval=(cfg_interval_start, cfg_interval_end))
+                                 cfg_interval=(cfg_interval_start, cfg_interval_end), forecast=forecast)
 
             generator = torch.Generator(device=device)
             if seed is not None:
@@ -187,6 +193,7 @@ class ImageToImage(_Pipeline):
             x0 = self._sample(sampler, cfg, x, sigmas, policy, progress_callback,
                               preview_callback, deepcache_interval,
                               generator=generator if seed is not None else None)
+            forecast.report()
             image, vae_decode_mode = self._decode(x0, policy, width, height)
             info = PipelineInfo(vae_decode_mode=vae_decode_mode)
             return (image, info) if return_info else image

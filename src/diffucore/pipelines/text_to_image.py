@@ -10,6 +10,7 @@ import torch
 from PIL import Image
 
 from ..runtime import perf_context
+from ..sampling import EwmaForecaster
 from ._anima import anima_text_to_image, _ANIMA_SCHEDULERS
 from ._flux import flux_text_to_image, _FLUX_SCHEDULERS
 from ._krea2 import krea2_text_to_image, _KREA2_SCHEDULERS
@@ -120,6 +121,7 @@ class TextToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback,
                 preview_callback=preview_callback,
                 return_info=return_info,
@@ -139,6 +141,7 @@ class TextToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback,
                 preview_callback=preview_callback,
                 return_info=return_info,
@@ -156,6 +159,7 @@ class TextToImage(_Pipeline):
                 beta_alpha=beta_alpha, beta_beta=beta_beta, lq_threshold=lq_threshold,
                 bm_weight=bm_weight, bm_alpha1=bm_alpha1, bm_beta1=bm_beta1,
                 bm_alpha2=bm_alpha2, bm_beta2=bm_beta2,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback,
                 preview_callback=preview_callback,
                 return_info=return_info,
@@ -173,6 +177,7 @@ class TextToImage(_Pipeline):
                 height=height if height is not None else default_size,
                 seed=seed, sampler=sampler, scheduler=flux_scheduler,
                 reference_images=reference_images,
+                forecast_ratio=forecast_ratio, forecast_sigma=forecast_sigma,
                 progress_callback=progress_callback,
                 preview_callback=preview_callback,
                 return_info=return_info,
@@ -181,6 +186,7 @@ class TextToImage(_Pipeline):
         the model's native resolution (512 for SD1.5, 1024 for SDXL). ``cfg_rescale``
         defaults to 0.7 for ZTSNR checkpoints, 0 otherwise (see ``CFGDenoiser``)."""
         model = self.model
+        forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
         policy = self._policy()
         device, compute_dtype = policy.device, policy.compute_dtype
         if width is None:
@@ -192,7 +198,7 @@ class TextToImage(_Pipeline):
             cond, uncond = self._encode_prompts(prompt, negative_prompt, width, height, policy)
             sigmas = self._sigmas(scheduler, steps, device, compute_dtype)
             cfg = self._denoiser(cond, uncond, cfg_scale, cfg_rescale, sigmas=sigmas,
-                                 cfg_interval=(cfg_interval_start, cfg_interval_end))
+                                 cfg_interval=(cfg_interval_start, cfg_interval_end), forecast=forecast)
 
             generator = torch.Generator(device=device)
             if seed is not None:
@@ -205,6 +211,7 @@ class TextToImage(_Pipeline):
             x0 = self._sample(sampler, cfg, x, sigmas, policy, progress_callback,
                               preview_callback, deepcache_interval,
                               generator=generator if seed is not None else None)
+            forecast.report()
             image, vae_decode_mode = self._decode(x0, policy, width, height)
             info = PipelineInfo(vae_decode_mode=vae_decode_mode)
             return (image, info) if return_info else image

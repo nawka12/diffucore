@@ -38,6 +38,7 @@ from .parameterization import (
 )
 from .denoiser import (ModelDenoiser, CFGDenoiser, MaskedDenoiser, guidance_interval_bounds, slg_window_bounds,
                        validate_slg)
+from .ewma_forecasting import EwmaForecaster, FlowForecaster, UNetForecaster
 from .samplers import (
     to_d,
     get_ancestral_step,
@@ -121,6 +122,9 @@ __all__ = [
     "guidance_interval_bounds",
     "slg_window_bounds",
     "validate_slg",
+    "EwmaForecaster",
+    "FlowForecaster",
+    "UNetForecaster",
     "to_d",
     "get_ancestral_step",
     "sample_euler",
