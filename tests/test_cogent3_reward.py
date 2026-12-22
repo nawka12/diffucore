@@ -335,7 +335,7 @@ def test_particle_seed_formula_and_registry():
         assert fn.func is K.sample_cogent3_reward and fn.keywords == kw
         assert K.REWARD_SAMPLERS[name] == 6
     assert set(K.REWARD_SAMPLERS) == {"cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward",
-                                     "cogent3_pump_rate_reward"}
+                                     "cogent3_pump_rate_reward", "secant_onset_reward"}
     assert {n for n in K.SAMPLERS if n.startswith("cogent3_reward")} == {"cogent3_reward"}
 
 
@@ -503,3 +503,29 @@ def test_lookahead_is_deterministic_dpmpp_2m_ending_at_the_final_x0():
     x0 = _dpmpp_2m_lookahead(den, x, 0.9, 6, 3.0)
     assert len(calls) == 6 and calls[0] == pytest.approx(0.9) and calls == sorted(calls, reverse=True)
     assert torch.equal(x0, torch.full_like(x, 0.25))
+
+
+def test_reward_evals_sets_every_particles_lookahead_and_defaults_to_six(monkeypatch):
+    seen, real = [], _anima._dpmpp_2m_lookahead
+
+    def spy(den, x, sigma, evals, shift):
+        seen.append(evals)
+        return real(den, x, sigma, evals, shift)
+    monkeypatch.setattr(_anima, "_dpmpp_2m_lookahead", spy)
+    _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([0.0]))
+    assert seen == [6] * 6
+    seen.clear()
+    _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([0.0]), reward_evals=3)
+    assert seen == [3] * 6
+
+
+def test_reward_evals_changes_only_the_scoring_not_the_winners_image(monkeypatch):
+    _, plain, _ = _gen(monkeypatch, "cogent3", lowres_sigma=0.9)
+    vals = iter([10.0, 0, 0, 0, 0, 0])
+    _, out, info = _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([next(vals)]), reward_evals=3)
+    assert info.reward["pick"] == 0 and torch.equal(out, plain)
+
+
+def test_reward_evals_below_one_is_refused(monkeypatch):
+    with pytest.raises(ValueError, match="reward_evals"):
+        _gen(monkeypatch, "cogent3_reward", lambda img: torch.tensor([0.0]), reward_evals=0)

@@ -81,6 +81,7 @@ from .samplers import (
     sample_secant_anneal_reward,
     sample_cogent3_onset_reward,
     sample_secant_onset,
+    sample_secant_onset_reward,
     get_sampler,
     SAMPLERS,
 )
@@ -166,6 +167,7 @@ __all__ = [
     "sample_secant_anneal_reward",
     "sample_cogent3_onset_reward",
     "sample_secant_onset",
+    "sample_secant_onset_reward",
     "get_sampler",
     "SAMPLERS",
 ]

@@ -53,6 +53,7 @@ _ANIMA_SAMPLERS = {
     "exp_heun_2_x0", "uni_pc", "uni_pc_bh2", "seeds_2", "seeds_3",
     "cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
     "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward",
+    "secant_onset_reward",
 }
 _FLOW_AWARE_SAMPLERS = {
     "er_sde", "dpm_2_ancestral", "dpmpp_sde", "dpmpp_2m_sde", "dpmpp_2m_sde_heun",
@@ -61,6 +62,7 @@ _FLOW_AWARE_SAMPLERS = {
     "cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
     "secant_onset", "sa_solver", "sa_solver_pece", "seeds_2", "seeds_3",
     "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward",
+    "secant_onset_reward",
 }
 # "ddim_uniform" is omitted: it starts below σ_max, but the init here is pure
 # noise at σ_max == 1.
@@ -238,11 +240,11 @@ def _anima_lowres(model: "ModelBundle", lowres_sigma: float) -> float:
     return lowres_sigma
 
 
-_ONSET_SAMPLERS = ("cogent3_pump_onset", "secant_onset", "cogent3_pump_onset_reward")
+_ONSET_SAMPLERS = ("cogent3_pump_onset", "secant_onset", "cogent3_pump_onset_reward", "secant_onset_reward")
 
 
 def _onset_lowres_sigma(sampler: str, lowres_sigma: float, reward: bool = False) -> float:
-    """``cogent3_pump_onset``, ``secant_onset`` and ``cogent3_pump_onset_reward`` run their
+    """``cogent3_pump_onset``, ``secant_onset`` and their ``_reward`` versions run their
     sub-stepped band at half res: on
     when the caller left it off, and never below the band it sub-steps. The reward samplers
     do the same, but only with a ``reward`` function (without one they are plain cogent3).
@@ -317,9 +319,10 @@ def _dpmpp_2m_lookahead(denoise, x: torch.Tensor, sigma: float, evals: int, shif
 
 
 def _reward_score_fn(model: "ModelBundle", reward_fn, cond_ctx, uncond_ctx, cfg_scale: float,
-                     cfg_lo: float, cfg_hi: float, shift: float, tick: Callable[[], None]):
+                     cfg_lo: float, cfg_hi: float, shift: float, tick: Callable[[], None],
+                     evals: int = _REWARD_LOOKAHEAD_EVALS):
     """``score_fn(x, sigma)`` for the reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`):
-    a cheap look at where particle ``x`` is heading. A 6-call deterministic DPM++(2M)
+    a cheap look at where particle ``x`` is heading. An ``evals``-call deterministic DPM++(2M)
     lookahead to x0 with every call at half res (same CFG band, no SLG, no TeaCache), the
     x0 2x average-pooled, VAE-decoded and handed to ``reward_fn`` (``[B, 3, H, W]`` in
     [-1, 1] to ``Tensor[B]``). ``tick`` runs before each model call (cancel point)."""
@@ -338,7 +341,7 @@ def _reward_score_fn(model: "ModelBundle", reward_fn, cond_ctx, uncond_ctx, cfg_
         return x_in.float() - sigma_b.float().view(-1, 1, 1, 1) * v.float()
 
     def score_fn(x, sigma):
-        x0 = _dpmpp_2m_lookahead(denoise, x.float(), sigma, _REWARD_LOOKAHEAD_EVALS, shift)
+        x0 = _dpmpp_2m_lookahead(denoise, x.float(), sigma, evals, shift)
         z = F.avg_pool2d(x0, 2)
         with torch.no_grad():
             image, _ = vae_decode_safe(model.vae, model.vae.process_out(z.to(policy.vae_dtype)), policy)
@@ -503,6 +506,7 @@ def anima_text_to_image(
     forecast_ratio: float = 0.0,
     forecast_sigma: float = 0.75,
     reward_fn: "Callable[[torch.Tensor], torch.Tensor] | None" = None,
+    reward_evals: int = _REWARD_LOOKAHEAD_EVALS,
     reference_image: "Image.Image | None" = None,
     reference_placement: str = "side",
     reference_sigma: "float | None" = None,
@@ -553,6 +557,9 @@ def anima_text_to_image(
     reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`) from their plain sampler to a
     best-of-k layout pick: it scores a half-res lookahead of each particle (see
     :func:`_reward_score_fn`) and forces the half-res layout band. Each particle keeps its own EWMA forecast state.
+    ``reward_evals`` is the number of model calls in each particle's lookahead (fewer is faster
+    and changes which particle some seeds pick).
+
     ``reference_image`` turns on reference attention (:class:`RefAttention`): every DiT call
     also attends to that image's keys/values, placed per ``reference_placement``. They come
     from a reference forward at each call's σ (``reference_sigma`` None) or once at
@@ -567,6 +574,8 @@ def anima_text_to_image(
     if reference_image is not None:
         _refuse_skip(model, teacache_thresh, "Reference attention", "Remove the reference image")
     reward = reward_fn is not None and sampler in REWARD_SAMPLERS
+    if reward_evals < 1:
+        raise ValueError(f"reward_evals must be >= 1; got {reward_evals}")
     forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
     if scheduler not in _ANIMA_SCHEDULERS:
         raise ValueError(f"Anima scheduler must be one of {_ANIMA_SCHEDULERS}; got {scheduler!r}")
@@ -738,7 +747,8 @@ def anima_text_to_image(
                     kwargs = dict(generator=gen, model_type="flow", shift=sched_shift)
                 elif sampler in ("exp_heun_2_x0", "uni_pc", "uni_pc_bh2"):  # deterministic, flow-aware
                     kwargs = dict(model_type="flow", shift=sched_shift)
-                if sampler in ("secant", "secant_anneal", "secant_onset", "secant_anneal_reward"):
+                if sampler in ("secant", "secant_anneal", "secant_onset", "secant_anneal_reward",
+                               "secant_onset_reward"):
                     kwargs.setdefault("generator", gen)
                     kwargs["curvature"] = curvature
                 # aether is stochastic but takes no model_type/shift.
@@ -747,7 +757,7 @@ def anima_text_to_image(
                 if sampler in ("euler_ancestral_anneal", "secant_anneal", "secant_onset", "cogent", "cogent3",
                                "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                                "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward",
-                               "cogent3_pump_rate_reward"):
+                               "cogent3_pump_rate_reward", "secant_onset_reward"):
                     kwargs["eta_max"] = eta_max
                 if sampler in ("cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                                "cogent3_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward"):
@@ -762,7 +772,8 @@ def anima_text_to_image(
                         total += (REWARD_SAMPLERS[sampler] - 1) * i_score
                         kwargs["score_fn"] = _reward_score_fn(
                             model, reward_fn, cond_ctx, uncond_ctx, cfg_scale, cfg_lo, cfg_hi, sched_shift,
-                            lambda: progress_callback(done[0], total) if progress_callback else None)
+                            lambda: progress_callback(done[0], total) if progress_callback else None,
+                            reward_evals)
                         kwargs["particle_state"] = (forecast.snapshot, forecast.restore)
                 with _step_progress(total, progress_callback, preview_callback) as on_step:
                     if "score_fn" in kwargs:
@@ -987,7 +998,8 @@ def anima_img2img(
                 kwargs = dict(generator=gen, model_type="flow", shift=sched_shift)
             elif sampler in ("exp_heun_2_x0", "uni_pc", "uni_pc_bh2"):  # deterministic, flow-aware
                 kwargs = dict(model_type="flow", shift=sched_shift)
-            if sampler in ("secant", "secant_anneal", "secant_onset", "secant_anneal_reward"):
+            if sampler in ("secant", "secant_anneal", "secant_onset", "secant_anneal_reward",
+                           "secant_onset_reward"):
                 kwargs.setdefault("generator", gen)
                 kwargs["curvature"] = curvature
             # aether is stochastic but takes no model_type/shift.
@@ -996,7 +1008,7 @@ def anima_img2img(
             if sampler in ("euler_ancestral_anneal", "secant_anneal", "secant_onset", "cogent", "cogent3",
                            "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                            "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward",
-                           "cogent3_pump_rate_reward"):
+                           "cogent3_pump_rate_reward", "secant_onset_reward"):
                 kwargs["eta_max"] = eta_max
             if sampler in ("cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                            "cogent3_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward"):

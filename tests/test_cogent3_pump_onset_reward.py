@@ -39,7 +39,8 @@ def test_registry_and_reward_samplers():
     assert fn.func is K.sample_cogent3_onset_reward
     assert fn.keywords == {"k": K.REWARD_SAMPLERS[NAME], "pump_strength": 0.08, "pump_h_ref": K.PUMP_H_REF}
     assert K.REWARD_SAMPLERS[NAME] >= 3
-    assert set(K.REWARD_SAMPLERS) == {"cogent3_reward", "secant_anneal_reward", NAME, "cogent3_pump_rate_reward"}
+    assert set(K.REWARD_SAMPLERS) == {"cogent3_reward", "secant_anneal_reward", NAME, "cogent3_pump_rate_reward",
+                                     "secant_onset_reward"}
     assert "sample_cogent3_onset_reward" in K.__all__
     from diffucore.sampling import sample_cogent3_onset_reward
     assert sample_cogent3_onset_reward is K.sample_cogent3_onset_reward
@@ -152,7 +153,7 @@ def test_pipeline_without_reward_fn_is_plain_cogent3_pump_onset_with_its_band(mo
     assert [c[:2] for c in bb.calls] == [c[:2] for c in bb2.calls]
     assert (8, 8) in {hw for _, hw, _ in bb.calls}
     _, out3, info3 = _gen(monkeypatch, NAME, lambda img: torch.tensor([0.0]), forecast_ratio=0.3)
-    assert info3.reward["k"] == 3 and torch.isfinite(out3).all()
+    assert info3.reward["k"] == 6 and torch.isfinite(out3).all()
 
 
 def test_pipeline_pump_and_gate_knobs_reach_the_sampler(monkeypatch):
