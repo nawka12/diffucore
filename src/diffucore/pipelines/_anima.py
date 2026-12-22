@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from ..models.anima_dit import BlockPrefix, TeaCache
+from ..models.anima_dit import BlockPrefix, RefAttention, TeaCache
 from ..runtime import (fp32_accumulation, no_cudnn_autotune, perf_context, staged, vae_decode_safe,
                        vae_fallback_to_fp32)
 from ._base import PipelineInfo, _step_progress, img2img_start, preprocess_image
@@ -389,6 +389,78 @@ def _anima_uncond_skip(model: "ModelBundle", layers, teacache_thresh: float) -> 
     return layers
 
 
+# Frame places the reference on the image's own grid, one untrained time step away, so the
+# model blends co-located tokens into see-through ghosts. Reading it only in the layout
+# steps keeps its pose and framing, and the later steps clear the ghosts.
+_FRAME_SIGMA_MIN = 0.8
+
+
+def _reference_sigma_min(placement: str, sigma_min: "float | None") -> float:
+    if sigma_min is not None:
+        return sigma_min
+    return _FRAME_SIGMA_MIN if placement == "frame" else 0.0
+
+
+def _reference_size(image: Image.Image, width: int, height: int) -> tuple[int, int]:
+    """The reference's own aspect at no more than the image's area (and never
+    upscaled), on the 16 px grid."""
+    iw, ih = image.size
+    scale = min(1.0, math.sqrt(width * height / (iw * ih)))
+    return max(16, round(iw * scale / 16) * 16), max(16, round(ih * scale / 16) * 16)
+
+
+def _encode_reference(model: "ModelBundle", image: Image.Image, width: int, height: int,
+                      seed: "int | None") -> tuple[torch.Tensor, torch.Tensor]:
+    """The reference's DiT-space latent and the fixed noise it is noised with (seed + 1)."""
+    policy = model.policy
+    device, dtype = policy.device, policy.compute_dtype
+    rw, rh = _reference_size(image, width, height)
+    pixels = preprocess_image(image, rw, rh).to(device, policy.vae_dtype)
+    with torch.no_grad(), no_cudnn_autotune(), staged([model.vae], device, policy.offload_idle):
+        z = model.vae.encode(pixels)
+        if z.dtype == torch.float16 and not torch.isfinite(z).all():
+            vae_fallback_to_fp32(model.vae, policy)
+            z = model.vae.encode(pixels.float())
+        z = model.vae.process_in(z).to(dtype)
+    gen = torch.Generator(device=device).manual_seed(seed + 1) if seed is not None else None
+    return z, torch.randn(z.shape, generator=gen, device=device, dtype=dtype)
+
+
+def _reference_backbone(backbone, ref: RefAttention, z_ref: torch.Tensor, noise_ref: torch.Tensor,
+                        write_ctx: torch.Tensor, plain_ctx, ref_sigma: "float | None",
+                        sigma_max: float = 1.0, full_w: "int | None" = None, sigma_min: float = 0.0):
+    """Wrap ``backbone`` so each call reads the reference keys/values in ``ref``. They are
+    written by a reference forward on ``write_ctx`` at the call's own σ (``z_ref`` noised
+    with the fixed ``noise_ref``) when ``ref_sigma`` is None, else once at ``ref_sigma``.
+    Calls on ``plain_ctx`` (the uncond context for a cond-only reference) or outside
+    [``sigma_min``, ``sigma_max``] run without it. A call narrower than ``full_w`` (the image's latent width,
+    e.g. a half-res layout call) gets the reference pooled by the same factor."""
+    written = [None]
+
+    def call(x, t, ctx, *a, **kw):
+        s = float(t.flatten()[0])
+        if ctx is plain_ctx or s > sigma_max or s < sigma_min:
+            return backbone(x, t, ctx, *a, **kw)
+        if ref_sigma is not None:
+            s = ref_sigma
+        if written[0] != (s, x.shape):
+            zr, nr = z_ref, noise_ref
+            k = round(full_w / x.shape[-1]) if full_w and x.shape[-1] < full_w else 1
+            if k > 1:
+                # Unpooled, the reference outnumbers the image's tokens k² to 1 at k x its scale.
+                zr = F.avg_pool2d(z_ref.float(), k).to(z_ref.dtype)
+                nr = (F.avg_pool2d(noise_ref.float(), k) * k).to(noise_ref.dtype)
+            ref.mode = "write"
+            ref.side_offset = x.shape[-1] // 2
+            xr = ((1.0 - s) * zr + s * nr).unsqueeze(2)
+            backbone(xr, torch.full((1,), s, device=t.device, dtype=t.dtype), write_ctx, ref=ref)
+            written[0] = (s, x.shape)
+        ref.mode = "read"
+        return backbone(x, t, ctx, *a, ref=ref, **kw)
+
+    return call
+
+
 def anima_text_to_image(
     model: "ModelBundle",
     prompt: str,
@@ -431,6 +503,13 @@ def anima_text_to_image(
     forecast_ratio: float = 0.0,
     forecast_sigma: float = 0.75,
     reward_fn: "Callable[[torch.Tensor], torch.Tensor] | None" = None,
+    reference_image: "Image.Image | None" = None,
+    reference_placement: str = "side",
+    reference_sigma: "float | None" = None,
+    reference_uncond: bool = True,
+    reference_blocks: "Sequence[int] | None" = None,
+    reference_sigma_max: float = 1.0,
+    reference_sigma_min: "float | None" = None,
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
     return_info: bool = False,
@@ -474,9 +553,19 @@ def anima_text_to_image(
     reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`) from their plain sampler to a
     best-of-k layout pick: it scores a half-res lookahead of each particle (see
     :func:`_reward_score_fn`) and forces the half-res layout band. Each particle keeps its own EWMA forecast state.
+    ``reference_image`` turns on reference attention (:class:`RefAttention`): every DiT call
+    also attends to that image's keys/values, placed per ``reference_placement``. They come
+    from a reference forward at each call's σ (``reference_sigma`` None) or once at
+    ``reference_sigma``. ``reference_uncond`` False keeps the uncond pass plain, so CFG
+    amplifies the reference. ``reference_blocks`` limits it to those blocks and
+    ``reference_sigma_max`` / ``reference_sigma_min`` to calls at σ in that range
+    (``reference_sigma_min`` None = 0.8 for ``"frame"``, else 0). Not with
+    TeaCache, CUDA Graphs or torch.compile; the reward lookahead runs without it.
     """
     if sampler not in _ANIMA_SAMPLERS:
         raise ValueError(f"Anima sampler must be one of {sorted(_ANIMA_SAMPLERS)}; got {sampler!r}")
+    if reference_image is not None:
+        _refuse_skip(model, teacache_thresh, "Reference attention", "Remove the reference image")
     reward = reward_fn is not None and sampler in REWARD_SAMPLERS
     forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
     if scheduler not in _ANIMA_SCHEDULERS:
@@ -542,6 +631,8 @@ def anima_text_to_image(
         gen = torch.Generator(device=device).manual_seed(seed) if seed is not None else None
         x = torch.randn(1, 16, h_lat, w_lat, generator=gen, device=device, dtype=dtype)
         # σ_max == 1, so the initial state is exactly pure noise.
+        if reference_image is not None:
+            z_ref, noise_ref = _encode_reference(model, reference_image, width, height, seed)
 
         # CFG only while σ in (lo, hi]. (0, 1) = always.
         cfg_lo, cfg_hi = guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
@@ -550,7 +641,7 @@ def anima_text_to_image(
 
         # 4. integrate the rectified-flow ODE/SDE
         backbone = model.backbone
-        run = _lowres_backbone(backbone, lowres_sigma, lowres_calibrated)
+        run = backbone
         # One TeaCache stream per CFG branch; their modulated inputs coincide.
         tc_cond, tc_uncond = _make_teacache(teacache_thresh, teacache_coefficients, cfg_scale,
                                             teacache_forecast, teacache_rule,
@@ -573,6 +664,14 @@ def anima_text_to_image(
             else:
                 cond_ctx = cached_ctx["cond_ctx"].to(device)
                 uncond_ctx = cached_ctx["uncond_ctx"].to(device)
+            if reference_image is not None:
+                ref = RefAttention(reference_placement, blocks=reference_blocks)
+                run = _reference_backbone(backbone, ref, z_ref, noise_ref, cond_ctx,
+                                          None if reference_uncond else uncond_ctx, reference_sigma,
+                                          reference_sigma_max, full_w=width // 8,
+                                          sigma_min=_reference_sigma_min(reference_placement,
+                                                                         reference_sigma_min))
+            run = _lowres_backbone(run, lowres_sigma, lowres_calibrated)
             reward_info = None
             if sampler == "euler":
                 total = len(sigmas) - 1
@@ -727,12 +826,15 @@ def anima_img2img(
     fdg_low: float = 1.0,
     forecast_ratio: float = 0.0,
     forecast_sigma: float = 0.75,
+    reference_image: "Image.Image | None" = None,
+    reference_placement: str = "side",
     progress_callback: Callable[[int, int], None] | None = None,
     preview_callback: Callable[[object], None] | None = None,
     return_info: bool = False,
 ) -> Image.Image:
     """Anima image-to-image, or inpaint when ``mask_image`` is given (white =
-    repaint).
+    repaint). ``reference_image`` / ``reference_placement`` add reference
+    attention as in :func:`anima_text_to_image`.
 
     Starts from the strength-noised init ``x_σ = (1-σ)·z0 + σ·ε``. For inpaint
     the keep region is pinned to ``z0`` at the x0 estimate each step (as SD's
@@ -749,6 +851,8 @@ def anima_img2img(
         raise ValueError(f"width/height must be divisible by 16; got {width}x{height}")
     slg_layers = _anima_slg(model, slg_layers, slg_scale, slg_start, slg_stop, teacache_thresh)
     uncond_skip = _anima_uncond_skip(model, uncond_skip_layers, teacache_thresh)
+    if reference_image is not None:
+        _refuse_skip(model, teacache_thresh, "Reference attention", "Remove the reference image")
     lowres_sigma = _anima_lowres(model, _onset_lowres_sigma(sampler, lowres_sigma))
     fdg_low = _anima_fdg(fdg_low)
     forecast = EwmaForecaster.for_architecture(model.spec.architecture, forecast_ratio, forecast_sigma)
@@ -809,6 +913,8 @@ def anima_img2img(
         sigma0 = sigmas[0].to(dtype)
         noise = torch.randn(z0.shape, generator=gen, device=device, dtype=dtype)
         x = (1.0 - sigma0) * z0 + sigma0 * noise            # x_σ = (1-σ)·z0 + σ·ε
+        if reference_image is not None:
+            z_ref, noise_ref = _encode_reference(model, reference_image, width, height, seed)
 
         mask_lat = None
         if mask_image is not None:
@@ -823,7 +929,6 @@ def anima_img2img(
 
         # 4. integrate against a CONST x0 closure (keep region pinned for inpaint)
         backbone = model.backbone
-        run = _lowres_backbone(backbone, lowres_sigma, lowres_calibrated)
         # One TeaCache stream per CFG branch.
         tc_cond, tc_uncond = _make_teacache(teacache_thresh, teacache_coefficients, cfg_scale,
                                             teacache_forecast, teacache_rule,
@@ -841,6 +946,12 @@ def anima_img2img(
             else:
                 cond_ctx = cached_ctx["cond_ctx"].to(device)
                 uncond_ctx = cached_ctx["uncond_ctx"].to(device)
+            run = backbone
+            if reference_image is not None:
+                run = _reference_backbone(backbone, RefAttention(reference_placement), z_ref, noise_ref,
+                                          cond_ctx, None, None, full_w=width // 8,
+                                          sigma_min=_reference_sigma_min(reference_placement, None))
+            run = _lowres_backbone(run, lowres_sigma, lowres_calibrated)
 
             def predict_x0(x_in, sigma_b):
                 x_5d = x_in.to(dtype).unsqueeze(2)

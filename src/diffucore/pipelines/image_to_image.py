@@ -60,6 +60,8 @@ class ImageToImage(_Pipeline):
         forecast_ratio: float = 0.0,
         forecast_sigma: float = 0.75,
         deepcache_interval: int = 1,
+        reference_image: "Image.Image | None" = None,
+        reference_placement: str = "side",
         progress_callback: Callable[[int, int], None] | None = None,
         preview_callback: Callable[[object], None] | None = None,
         return_info: bool = False,
@@ -69,6 +71,8 @@ class ImageToImage(_Pipeline):
         ``strength`` in ``(0, 1]`` controls how much of the init image survives."""
         if not 0.0 < strength <= 1.0:
             raise ValueError(f"strength must be in (0, 1], got {strength}")
+        if reference_image is not None and self.model.spec.architecture != "anima":
+            raise ValueError("reference_image (reference attention) is only supported for Anima models")
         if self.model.spec.architecture == "anima":
             from ._anima import anima_img2img
             return anima_img2img(
@@ -95,6 +99,7 @@ class ImageToImage(_Pipeline):
                 fdg_low=fdg_low,
                 forecast_ratio=forecast_ratio,
                 forecast_sigma=forecast_sigma,
+                reference_image=reference_image, reference_placement=reference_placement,
                 progress_callback=progress_callback, preview_callback=preview_callback,
                 return_info=return_info,
             )

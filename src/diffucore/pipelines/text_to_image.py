@@ -68,12 +68,16 @@ class TextToImage(_Pipeline):
         reward_fn: "Callable[[object], object] | None" = None,
         deepcache_interval: int = 1,
         reference_images: "list[Image.Image] | None" = None,
+        reference_image: "Image.Image | None" = None,
+        reference_placement: str = "side",
         progress_callback: Callable[[int, int], None] | None = None,
         preview_callback: Callable[[object], None] | None = None,
         return_info: bool = False,
     ) -> Image.Image:
         if reference_images and self.model.spec.architecture != "flux2":
             raise ValueError("reference_images is only supported for FLUX.2 models")
+        if reference_image is not None and self.model.spec.architecture != "anima":
+            raise ValueError("reference_image (reference attention) is only supported for Anima models")
         if self.model.spec.architecture == "anima":
             # The default scheduler ("karras") and other SD-only schedules don't
             # apply to a flow model; fall back to the rectified-flow schedule.
@@ -104,6 +108,8 @@ class TextToImage(_Pipeline):
                 forecast_ratio=forecast_ratio,
                 forecast_sigma=forecast_sigma,
                 reward_fn=reward_fn,
+                reference_image=reference_image,
+                reference_placement=reference_placement,
                 progress_callback=progress_callback,
                 preview_callback=preview_callback,
                 return_info=return_info,

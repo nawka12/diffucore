@@ -283,6 +283,7 @@ class _Attention(nn.Module):
         # policy opts in.
         self.attn_backend = "sdpa"
         self.fused_glue = False
+        self.ref: Optional[Tuple["RefAttention", int]] = None   # (state, block index), set per forward
 
     def forward(self, x: torch.Tensor, context: Optional[torch.Tensor], rope_emb: Optional[torch.Tensor],
                 null_keys: int = 0) -> torch.Tensor:
@@ -300,6 +301,8 @@ class _Attention(nn.Module):
         if self.is_selfattn and rope_emb is not None:
             q = _apply_rope(q, rope_emb)
             k = _apply_rope(k, rope_emb)
+        if self.ref is not None:
+            k, v = self.ref[0].kv(self.ref[1], k, v)
         # SDPA by default; "fa2_turing" / "int8_turing" swap in the sm75 kernels.
         out = attention_blhd(q, k, v, self.attn_backend, null_keys)
         return self.output_proj(out)
@@ -330,6 +333,8 @@ class _Attention(nn.Module):
         if q is None or k is None:
             return None
         v = rearrange(vp, "b s (h d) -> b s h d", h=self.n_heads, d=self.head_dim)
+        if self.ref is not None:
+            k, v = self.ref[0].kv(self.ref[1], k, v)
         return self.output_proj(attention_blhd(q, k, v, self.attn_backend, null_keys))
 
 
@@ -750,6 +755,46 @@ class BlockPrefix:
         self.state: Optional[Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]] = None
 
 
+class RefAttention:
+    """Training-free reference attention (after ControlNet's reference_only). A forward
+    in ``"write"`` mode stores each block's self-attention keys and values for a
+    reference latent; one in ``"read"`` mode appends them to the image's own, so image
+    tokens can copy from the reference. ``placement`` sets the reference's RoPE
+    position: ``"frame"`` = video frame ``frame`` on the image's h/w grid, ``"side"`` =
+    right of the image (set ``side_offset`` to the image width in tokens). ``blocks``
+    limits reading to those block indices (None = all)."""
+
+    def __init__(self, placement: str = "frame", frame: int = 1, blocks: Optional[Sequence[int]] = None):
+        if placement not in ("frame", "side"):
+            raise ValueError(f"placement must be 'frame' or 'side'; got {placement!r}")
+        self.placement, self.frame = placement, frame
+        self.blocks = None if blocks is None else frozenset(blocks)
+        self.mode = "write"
+        self.side_offset = 0
+        self.store: dict = {}
+
+    def rope(self, pos_embedder: "_VideoRoPE3D", x_B_T_H_W_D: torch.Tensor, fps) -> torch.Tensor:
+        """RoPE rows for the reference tokens at their placement."""
+        _, T, H, W, _ = x_B_T_H_W_D.shape
+        if self.placement == "frame":
+            full = pos_embedder(x_B_T_H_W_D.new_empty(1, T + self.frame, H, W, 1), fps)
+            return full[self.frame * H * W:]
+        Wf = self.side_offset + W
+        full = pos_embedder(x_B_T_H_W_D.new_empty(1, T, H, Wf, 1), fps)
+        return full.view(T, H, Wf, *full.shape[1:])[:, :, self.side_offset:].reshape(-1, *full.shape[1:])
+
+    def kv(self, i: int, k: torch.Tensor, v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.blocks is not None and i not in self.blocks:
+            return k, v
+        if self.mode == "write":
+            self.store[i] = (k, v)
+            return k, v
+        kr, vr = self.store[i]
+        B = k.shape[0]
+        return (torch.cat([k, kr.expand(B, -1, -1, -1).to(k.dtype)], dim=1),
+                torch.cat([v, vr.expand(B, -1, -1, -1).to(v.dtype)], dim=1))
+
+
 class CosmosDiT(nn.Module):
     """Cosmos-Predict2-style DiT backbone (the inner net of Anima)."""
 
@@ -770,6 +815,7 @@ class CosmosDiT(nn.Module):
         self.final_layer = _FinalLayer(cfg)
         self.pos_embedder = _VideoRoPE3D(cfg)
         self._ctx_lengths: list = []   # (weakref to context, its _version, kept rows)
+        self._ref_hooked = False
 
     # ------------------------------------------------------------------ #
     # forward
@@ -830,13 +876,24 @@ class CosmosDiT(nn.Module):
         teacache: Optional["TeaCache"] = None,
         skip_layers: tuple[int, ...] = (),
         prefix: Optional[BlockPrefix] = None,
+        ref: Optional[RefAttention] = None,
     ) -> torch.Tensor:
         orig_shape = list(x.shape)
         x = _pad_to_patch_size(x, (self.cfg.patch_temporal, self.cfg.patch_spatial, self.cfg.patch_spatial))
 
         x_B_T_H_W_D = self._embed(x, padding_mask)
         # (L, D/2, 2, 2) → (1, L, 1, D/2, 2, 2) to broadcast over (B, head).
-        rope_emb = self.pos_embedder(x_B_T_H_W_D, fps=fps).unsqueeze(1).unsqueeze(0)
+        if ref is not None and ref.mode == "write":
+            rope_emb = ref.rope(self.pos_embedder, x_B_T_H_W_D, fps)
+        else:
+            rope_emb = self.pos_embedder(x_B_T_H_W_D, fps=fps)
+        rope_emb = rope_emb.unsqueeze(1).unsqueeze(0)
+        # Hooks are reset by the next forward without a reference, so a failed run
+        # can't leak them into the next one.
+        if ref is not None or self._ref_hooked:
+            for i, block in enumerate(self.blocks):
+                block.self_attn.ref = None if ref is None else (ref, i)
+            self._ref_hooked = ref is not None
 
         if timesteps.ndim == 1:
             timesteps = timesteps.unsqueeze(1)
@@ -957,8 +1014,9 @@ class AnimaDiT(CosmosDiT):
         teacache: Optional["TeaCache"] = None,
         skip_layers: tuple[int, ...] = (),
         prefix: Optional[BlockPrefix] = None,
+        ref: Optional[RefAttention] = None,
     ) -> torch.Tensor:
         if t5xxl_ids is not None:
             context = self.preprocess_text_embeds(context, t5xxl_ids, t5xxl_weights=t5xxl_weights)
         return super().forward(x, timesteps, context, fps=fps, padding_mask=padding_mask, teacache=teacache,
-                               skip_layers=skip_layers, prefix=prefix)
+                               skip_layers=skip_layers, prefix=prefix, ref=ref)
