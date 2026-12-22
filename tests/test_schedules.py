@@ -824,3 +824,70 @@ def test_relay_tilt_invalid_args_raise():
         S.relay_tilt_schedule(view, 20, sigma_end=0.5)
     with pytest.raises(ValueError):
         S.relay_tilt_schedule(view, 20, top_sigma=1.0)
+
+
+# ── density_schedule and trifocal, a Scheduler Lab design ─
+
+_TRIFOCAL_32 = [1.0, 0.9972, 0.9942, 0.991, 0.9875, 0.9836, 0.9792, 0.974, 0.9676, 0.9584,
+                0.941, 0.9217, 0.8993, 0.8712, 0.8308, 0.7976, 0.7597, 0.7131, 0.6614, 0.5791,
+                0.5069, 0.4365, 0.3631, 0.2732, 0.1932, 0.1538, 0.1224, 0.0949, 0.0698, 0.0464,
+                0.0242, 0.003, 0.0]
+
+
+def _bands(sig):
+    s = sig[:-1]
+    return int((s >= 0.95).sum()), int(((s < 0.95) & (s >= 0.3)).sum()), int((s < 0.3).sum())
+
+
+def test_trifocal_stops_at_32_steps():
+    sig = S.flow_table_schedule("trifocal", shift=3.0, steps=32)
+    assert torch.allclose(sig, torch.tensor(_TRIFOCAL_32), atol=6e-5)
+    assert _bands(sig) == (10, 13, 9)
+    assert _bands(S.flow_table_schedule("trifocal", shift=3.0, steps=30)) == (9, 13, 8)
+
+
+def test_trifocal_endpoints_and_descent():
+    for shift in (1.0, 1.5, 3.0, 5.0):
+        for steps in range(9, 81):
+            sig = S.flow_table_schedule("trifocal", shift=shift, steps=steps)
+            assert sig.shape[0] == steps + 1 and sig[0].item() == 1.0 and sig[-1].item() == 0.0
+            assert torch.all(sig[:-1] > sig[1:]), (shift, steps)
+            floor = shift * 0.001 / (1 + (shift - 1) * 0.001)
+            assert abs(sig[-2].item() - max(0.003, floor)) < 1e-6
+
+
+def test_trifocal_only_adds_two_stops_to_its_density():
+    view = S.FlowSamplingView(3.0)
+    for steps in (32, 34):
+        base = S.density_schedule(view, steps - 2, S._TRIFOCAL, dtype=torch.float64)
+        sig = S.trifocal_schedule(view, steps, dtype=torch.float64)
+        assert set(base.tolist()) < set(sig.tolist())
+        added = [s for s in sig.tolist() if s not in base.tolist()]
+        assert abs(added[0] - 0.80) < 0.01 and abs(added[1] - 0.715) < 0.01, added
+        # They halve the two widest λ steps between the first σ < 0.95 and σ 0.3.
+        mid = lambda s: -torch.logit(s[(s < 0.95) & (s >= 0.3)])
+        assert torch.diff(mid(sig)).max() < torch.diff(mid(base)).topk(3).values[2] + 1e-9
+
+
+def test_trifocal_needs_nine_steps():
+    import pytest
+    with pytest.raises(ValueError, match="at least 9 steps"):
+        S.flow_table_schedule("trifocal", shift=3.0, steps=8)
+
+
+def test_density_schedule_flat_is_normal():
+    view = S.FlowSamplingView(3.0)
+    flat = S.density_schedule(view, 30, ((1.0, 1.0), (0.0, 1.0)))
+    assert torch.allclose(flat, S.normal_schedule(view, 30), atol=1e-5)
+
+
+def test_density_schedule_invalid_handles_raise():
+    import pytest
+    view = S.FlowSamplingView(3.0)
+    for bad in (((1.0, 1.0),), ((0.9, 1.0), (0.0, 1.0)), ((1.0, 1.0), (0.1, 1.0)),
+                ((1.0, 1.0), (0.5, 1.0), (0.6, 1.0), (0.0, 1.0)),
+                ((1.0, -1.0), (0.0, 1.0)), ((1.0, 0.0), (0.0, 0.0))):
+        with pytest.raises(ValueError):
+            S.density_schedule(view, 10, bad)
+    with pytest.raises(ValueError):
+        S.density_schedule(view, 0, ((1.0, 1.0), (0.0, 1.0)))

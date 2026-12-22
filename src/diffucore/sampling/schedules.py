@@ -33,6 +33,8 @@ __all__ = [
     "pump_dual_schedule",
     "pump_taper_schedule",
     "relay_tilt_schedule",
+    "density_schedule",
+    "trifocal_schedule",
     "flow_table_schedule",
     "FlowSamplingView",
 ]
@@ -699,6 +701,87 @@ def relay_tilt_schedule(schedule, steps: int, *, pump_end: float = 0.45,
     return append_zero(sigmas.to(device=device, dtype=dtype))
 
 
+def density_schedule(schedule, steps: int, handles, *, design_shift: float = 3.0,
+                     last_sigma: float = 0.003, grid: int = 4096,
+                     device: torch.device | str = "cpu",
+                     dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """A schedule drawn as a step density over model time ``t``, piecewise linear
+    through ``handles`` = ``((σ, density), ...)`` from σ 1 down to σ 0, the σ read
+    at ``design_shift``.
+
+    Stops are the density's inverse CDF at ``linspace(0, 1, steps)`` from
+    ``σ_max`` to ``last_sigma`` (or the table floor when that is higher), the
+    construction ``beta_mix`` uses, mapped through the model's σ(t). Only
+    density ratios matter. Handles stay put in model time, so another shift
+    moves their σ the way it moves ``beta_mix``'s.
+    """
+    if steps < 1:
+        raise ValueError("steps must be >= 1")
+    hs = torch.tensor([float(s) for s, _ in handles], dtype=torch.float64)
+    hd = torch.tensor([float(d) for _, d in handles], dtype=torch.float64)
+    if len(handles) < 2 or hs[0] != 1.0 or hs[-1] != 0.0 or not bool((hs[1:] < hs[:-1]).all()):
+        raise ValueError("handles must run from σ 1 down to σ 0, strictly descending")
+    if bool((hd < 0).any()) or not bool((hd > 0).any()):
+        raise ValueError("handle densities must be >= 0 and not all 0")
+    ds, shift = float(design_shift), float(schedule.shift)
+    hx = 1.0 - hs / (ds - (ds - 1.0) * hs)                       # x = 1 - t
+    floor_t = 1.0 / schedule.multiplier
+    end = max(float(last_sigma), shift * floor_t / (1.0 + (shift - 1.0) * floor_t))
+    x_end = 1.0 - end / (shift - (shift - 1.0) * end)
+
+    xc = (torch.arange(grid, dtype=torch.float64) + 0.5) / grid * x_end
+    k = torch.searchsorted(hx, xc, right=True).clamp(1, len(handles) - 1)
+    w = ((xc - hx[k - 1]) / (hx[k] - hx[k - 1])).clamp(0.0, 1.0)
+    pdf = (hd[k - 1] + w * (hd[k] - hd[k - 1])).clamp(min=0.0)
+    cdf = torch.cat([torch.zeros(1, dtype=torch.float64), pdf.cumsum(0)])
+    q = torch.linspace(0.0, 1.0, steps, dtype=torch.float64) * cdf[-1]
+    idx = torch.searchsorted(cdf, q).clamp(1, grid)
+    c0, c1 = cdf[idx - 1], cdf[idx]
+    f = ((q - c0) / (c1 - c0).clamp_min(1e-300)).clamp(0.0, 1.0)
+    t = (1.0 - (idx - 1 + f) / grid * x_end).clamp(min=floor_t)
+    sigmas = shift * t / (1.0 + (shift - 1.0) * t)
+    return append_zero(sigmas.to(device=device, dtype=dtype))
+
+
+def _trifocal_density(n: int = 32, eps: float = 2e-4) -> tuple:
+    """``trifocal``'s step density as :func:`density_schedule` handles, (σ at shift 3,
+    relative density). Layout (σ >= 0.95) falls from 8.1× at σ 1 to 1×. Shapes (0.95 to
+    0.3) is a cosine valley over model time with mean 1, 3× denser at its edges than in
+    the middle. Detail stays at 1× to σ 0.2491, then rises to 9.5×. The jumps at the
+    Shapes edges are handle pairs ``eps`` apart in x = 1 - t."""
+    x_of = lambda s: 1.0 - s / (3.0 - 2.0 * s)
+    s_of = lambda x: 3.0 * (1.0 - x) / (3.0 - 2.0 * x)
+    peak, rise, ratio = 8.1155, 9.4673, 3.0
+    x0, x1 = x_of(0.95), x_of(0.3)
+    h = [(1.0, peak), (s_of(x0 - eps), peak + (1.0 - peak) * (x0 - eps) / x0)]
+    for k in range(n + 1):
+        u = k / n
+        h.append((s_of(x0 + eps + (x1 - x0 - 2.0 * eps) * u),
+                  (2.0 + (ratio - 1.0) * (1.0 + math.cos(2.0 * math.pi * u))) / (ratio + 1.0)))
+    return tuple(h + [(s_of(x1 + eps), 1.0), (0.2491, 1.0), (0.0, rise)])
+
+
+_TRIFOCAL = _trifocal_density()
+
+
+def trifocal_schedule(schedule, steps: int, *, device: torch.device | str = "cpu",
+                      dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Separate step spacing for Layout, Shapes and Detail (:func:`_trifocal_density`),
+    placed at ``steps - 2``, plus one stop at the λ midpoint of each of the two widest λ
+    steps inside Shapes: near σ 0.80 and 0.72 at 30 to 40 steps. 10/13/9 at 32 steps."""
+    base = density_schedule(schedule, max(steps - 2, 1), _TRIFOCAL, dtype=torch.float64)
+    shift = float(schedule.shift)
+    t = base / (shift - (shift - 1.0) * base)
+    lam = -base[:-1].logit()
+    top, bottom = (s / (3.0 - 2.0 * s) for s in (0.95, 0.3))   # Shapes' edges in model time
+    gaps = [i for i in range(len(lam) - 1) if t[i] < top and t[i + 1] >= bottom]
+    if len(gaps) < 2:
+        raise ValueError(f"trifocal needs at least 9 steps; got {steps}")
+    widest = sorted(gaps, key=lambda i: float(lam[i] - lam[i + 1]))[:2]
+    added = torch.stack([(-(lam[i] + lam[i + 1]) / 2).sigmoid() for i in widest])
+    return torch.cat([base, added]).sort(descending=True).values.to(device=device, dtype=dtype)
+
+
 # Flow table schedulers, evaluated against a FlowSamplingView. ``flow`` /
 # ``flow_dyn`` / ``oss`` are computed in the pipelines. ``ddim_uniform`` is
 # SD-only: it starts below σ_max, and the flow pipelines init at σ_max == 1.
@@ -716,6 +799,7 @@ _FLOW_TABLE_SCHEDULERS = {
     "pump_taper": pump_taper_schedule,
     "secant_tilt": secant_tilt_schedule,
     "relay_tilt": relay_tilt_schedule,
+    "trifocal": trifocal_schedule,
 }
 
 
