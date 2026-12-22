@@ -53,6 +53,14 @@ def slg_window_bounds(sigmas, start: float, stop: float) -> tuple[float, float]:
     return guidance_interval_bounds(sigmas, steps[0] / n, (steps[-1] + 1) / n)
 
 
+def validate_sigma_window(window, name: str) -> tuple[float, float]:
+    """A flow model's guidance window given as ``(lo, hi)`` in σ: on while ``lo < sigma <= hi``."""
+    lo, hi = (float(v) for v in window)
+    if not 0.0 <= lo < hi <= 1.0:
+        raise ValueError(f"{name} must be (lo, hi) with 0 <= lo < hi <= 1; got {window}")
+    return lo, hi
+
+
 class ModelDenoiser:
     """Wrap a backbone into an x0 estimator in sigma space.
 

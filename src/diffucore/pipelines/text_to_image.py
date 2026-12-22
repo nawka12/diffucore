@@ -38,6 +38,8 @@ class TextToImage(_Pipeline):
         slg_scale: float = 0.0,
         slg_start: float = 0.0,
         slg_stop: float = 1.0,
+        cfg_sigmas: "tuple[float, float] | None" = None,
+        slg_sigmas: "tuple[float, float] | None" = None,
         width: int | None = None,
         height: int | None = None,
         sampler: str = "euler",
@@ -82,6 +84,8 @@ class TextToImage(_Pipeline):
             raise ValueError("reference_images is only supported for FLUX.2 models")
         if reference_image is not None and self.model.spec.architecture != "anima":
             raise ValueError("reference_image (reference attention) is only supported for Anima models")
+        if (cfg_sigmas or slg_sigmas) and self.model.spec.architecture != "anima":
+            raise ValueError("cfg_sigmas / slg_sigmas are only supported for Anima models")
         if self.model.spec.architecture == "anima":
             # The default scheduler ("karras") and other SD-only schedules don't
             # apply to a flow model; fall back to the rectified-flow schedule.
@@ -94,6 +98,7 @@ class TextToImage(_Pipeline):
                 seed=seed, sampler=sampler, scheduler=anima_scheduler,
                 cfg_interval_start=cfg_interval_start, cfg_interval_end=cfg_interval_end,
                 slg_layers=slg_layers, slg_scale=slg_scale, slg_start=slg_start, slg_stop=slg_stop,
+                cfg_sigmas=cfg_sigmas, slg_sigmas=slg_sigmas,
                 uncond_skip_layers=uncond_skip_layers,
                 curvature=curvature, eta_max=eta_max, gate_reduce=gate_reduce,
                 rsi_rate=rsi_rate, rsi_trust=rsi_trust, rsi_gate=rsi_gate,

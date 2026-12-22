@@ -35,6 +35,7 @@ from ..sampling import (
     get_sampler,
     guidance_interval_bounds,
     slg_window_bounds,
+    validate_sigma_window,
     validate_slg,
 )
 from ..sampling.samplers import ONSET_SIGMA, REWARD_SAMPLERS, reward_score_index
@@ -497,6 +498,8 @@ def anima_text_to_image(
     slg_scale: float = 0.0,
     slg_start: float = 0.0,
     slg_stop: float = 1.0,
+    cfg_sigmas: "tuple[float, float] | None" = None,
+    slg_sigmas: "tuple[float, float] | None" = None,
     uncond_skip_layers: "tuple[int, ...] | list[int] | None" = None,
     shift: float = 3.0,
     width: int = 1024,
@@ -560,6 +563,10 @@ def anima_text_to_image(
     on steps ``slg_start <= i / n < slg_stop``. At CFG 1 it builds on the skipped
     branch, so scale 1 is plain cond. Not with TeaCache or CUDA Graphs.
 
+    ``cfg_sigmas`` and ``slg_sigmas``, each ``(lo, hi)``, give those two windows in σ
+    instead (on while ``lo < σ <= hi``), so they stay put when the scheduler, step count
+    or strength changes. They replace ``cfg_interval_*`` and ``slg_start``/``slg_stop``.
+
     ``uncond_skip_layers`` skips those blocks in the uncond forward on the same
     steps (ComfyUI's SkipLayerGuidanceDiTSimple): no extra forward, independent of
     ``slg_scale``. Same restrictions as SLG.
@@ -608,6 +615,10 @@ def anima_text_to_image(
     # Spatial dims must be divisible by VAE-stride·patch = 8·2 = 16.
     if width % 16 or height % 16:
         raise ValueError(f"width/height must be divisible by 16; got {width}x{height}")
+    if cfg_sigmas is not None:
+        cfg_sigmas = validate_sigma_window(cfg_sigmas, "cfg_sigmas")
+    if slg_sigmas is not None:
+        slg_sigmas = validate_sigma_window(slg_sigmas, "slg_sigmas")
     slg_layers = _anima_slg(model, slg_layers, slg_scale, slg_start, slg_stop, teacache_thresh)
     uncond_skip = _anima_uncond_skip(model, uncond_skip_layers, teacache_thresh)
     lowres_sigma = _anima_lowres(model, _onset_lowres_sigma(sampler, lowres_sigma, reward))
@@ -667,8 +678,8 @@ def anima_text_to_image(
             z_ref, noise_ref = _encode_reference(model, reference_image, width, height, seed)
 
         # CFG only while σ in (lo, hi]. (0, 1) = always.
-        cfg_lo, cfg_hi = guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
-        skip_lo, skip_hi = slg_window_bounds(sigmas, slg_start, slg_stop)
+        cfg_lo, cfg_hi = cfg_sigmas or guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
+        skip_lo, skip_hi = slg_sigmas or slg_window_bounds(sigmas, slg_start, slg_stop)
         forecast.plan(sigmas)
 
         # 4. integrate the rectified-flow ODE/SDE
@@ -840,6 +851,8 @@ def anima_img2img(
     slg_scale: float = 0.0,
     slg_start: float = 0.0,
     slg_stop: float = 1.0,
+    cfg_sigmas: "tuple[float, float] | None" = None,
+    slg_sigmas: "tuple[float, float] | None" = None,
     uncond_skip_layers: "tuple[int, ...] | list[int] | None" = None,
     shift: float = 3.0,
     width: int = 1024,
@@ -894,6 +907,10 @@ def anima_img2img(
         raise ValueError(f"strength must be in (0, 1], got {strength}")
     if width % 16 or height % 16:
         raise ValueError(f"width/height must be divisible by 16; got {width}x{height}")
+    if cfg_sigmas is not None:
+        cfg_sigmas = validate_sigma_window(cfg_sigmas, "cfg_sigmas")
+    if slg_sigmas is not None:
+        slg_sigmas = validate_sigma_window(slg_sigmas, "slg_sigmas")
     slg_layers = _anima_slg(model, slg_layers, slg_scale, slg_start, slg_stop, teacache_thresh)
     uncond_skip = _anima_uncond_skip(model, uncond_skip_layers, teacache_thresh)
     if reference_image is not None:
@@ -968,8 +985,8 @@ def anima_img2img(
         z0_f = z0.float()
 
         # Guidance interval over the sliced schedule. (0, 1) = always.
-        cfg_lo, cfg_hi = guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
-        skip_lo, skip_hi = slg_window_bounds(sigmas, slg_start, slg_stop)
+        cfg_lo, cfg_hi = cfg_sigmas or guidance_interval_bounds(sigmas, cfg_interval_start, cfg_interval_end)
+        skip_lo, skip_hi = slg_sigmas or slg_window_bounds(sigmas, slg_start, slg_stop)
         forecast.plan(sigmas)
 
         # 4. integrate against a CONST x0 closure (keep region pinned for inpaint)

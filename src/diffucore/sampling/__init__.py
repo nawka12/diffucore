@@ -37,7 +37,7 @@ from .parameterization import (
     FlowMatchingConstScaling,
 )
 from .denoiser import (ModelDenoiser, CFGDenoiser, MaskedDenoiser, guidance_interval_bounds, slg_window_bounds,
-                       validate_slg)
+                       validate_sigma_window, validate_slg)
 from .ewma_forecasting import EwmaForecaster, FlowForecaster, UNetForecaster
 from .samplers import (
     to_d,
@@ -122,6 +122,7 @@ __all__ = [
     "MaskedDenoiser",
     "guidance_interval_bounds",
     "slg_window_bounds",
+    "validate_sigma_window",
     "validate_slg",
     "EwmaForecaster",
     "FlowForecaster",

@@ -425,3 +425,45 @@ def test_uncond_skip_is_rejected_with_teacache_cuda_graphs_and_compile_but_only_
         _i2i(compiled, uncond_skip_layers=(2,))
     assert _anima._anima_uncond_skip(graphs, (), 0.3) == ()
     assert _anima._anima_uncond_skip(compiled, None, 0.0) == ()
+
+
+# ── windows given in sigma ──────────────────────────────────────────
+
+@pytest.mark.parametrize("path", ["euler", "t2i", "i2i", "inpaint"])
+@pytest.mark.parametrize("scheduler, steps", [("flow", 6), ("beta_mix", 12), ("normal", 9)])
+def test_sigma_windows_hold_on_any_grid(monkeypatch, path, scheduler, steps):
+    model, _ = _bundle(monkeypatch)
+    kw = dict(steps=steps, scheduler=scheduler, cfg_scale=3.0, cfg_sigmas=(0.35, 0.9), slg_layers=(2,), slg_scale=2.0,
+              slg_sigmas=(0.5, 0.8), width=64, height=64, seed=5, sampler="euler" if path == "euler" else "dpmpp_2m",
+              cfg_interval_start=0.9, slg_stop=0.1)   # the sigma windows replace the step windows
+    if path in ("euler", "t2i"):
+        anima_text_to_image(model, "p", "n", **kw)
+    else:
+        mask = Image.new("L", (64, 64), 255) if path == "inpaint" else None
+        anima_img2img(model, "p", Image.new("RGB", (64, 64)), "n", mask_image=mask, strength=0.9, **kw)
+    ran = {b: {s for s, k in model.backbone.calls if k == b} for b in ("cond", "uncond", "skip")}
+    assert ran["uncond"] == {s for s in ran["cond"] if 0.35 < s <= 0.9} != set()
+    assert ran["skip"] == {s for s in ran["cond"] if 0.5 < s <= 0.8} != set()
+    assert ran["cond"] > ran["uncond"] > ran["skip"]
+
+
+def test_a_full_sigma_window_is_always_on(monkeypatch):
+    model, latents = _bundle(monkeypatch)
+    kw = dict(steps=4, cfg_scale=3.0, width=64, height=64, seed=5, slg_layers=(2,), slg_scale=2.0)
+    anima_text_to_image(model, "p", "n", **kw)
+    anima_text_to_image(model, "p", "n", cfg_sigmas=(0.0, 1.0), slg_sigmas=(0.0, 1.0), **kw)
+    assert torch.equal(latents[0], latents[1])
+
+
+@pytest.mark.parametrize("name", ["cfg_sigmas", "slg_sigmas"])
+def test_bad_sigma_windows_are_rejected(monkeypatch, name):
+    model, _ = _bundle(monkeypatch)
+    for bad in ((0.8, 0.5), (0.5, 0.5), (-0.1, 0.5), (0.5, 1.1), (float("nan"), 0.5)):
+        with pytest.raises(ValueError, match=name):
+            anima_text_to_image(model, "p", "n", steps=2, width=64, height=64, **{name: bad})
+    model.spec.architecture = "krea2"
+    image, mask = Image.new("RGB", (64, 64)), Image.new("L", (64, 64), 255)
+    for run in (lambda **k: TextToImage(model)("p", **k), lambda **k: ImageToImage(model)("p", image, **k),
+                lambda **k: Inpaint(model)("p", image, mask, **k)):
+        with pytest.raises(ValueError, match="only supported for Anima"):
+            run(**{name: (0.3, 0.9)})
