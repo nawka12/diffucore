@@ -60,6 +60,7 @@ __all__ = [
     "sample_cogent3",
     "sample_cogent3_onset",
     "sample_cogent3_reward",
+    "sample_rsi",
     "sample_secant_anneal_reward",
     "sample_cogent3_onset_reward",
     "REWARD_SAMPLERS",
@@ -1369,6 +1370,149 @@ def sample_cogent3(
         pump_h_ref=pump_h_ref, generator=generator, callback=callback,
         model_type=model_type, gate_reduce=gate_reduce, gate_stats=gate_stats)
     return state.x
+
+
+def _rsi_c_lin(h):
+    """Exact linear-denoiser 2nd-order weight across a λ-step ``h``::
+
+        (h - 1 + e^(-h)) / (h · (1 - e^(-h)))   →   1/2 + h/12  as h → 0
+
+    :func:`sample_dpmpp_2m_sde` hardcodes the small-``h`` limit 1/2; RSI uses
+    the exact divided-difference factor so its online gain is the only learned
+    quantity. The series branch keeps small steps from cancelling."""
+    if abs(float(h)) < 1e-3:
+        return 0.5 + h / 12.0
+    if isinstance(h, torch.Tensor):
+        e = (-h).expm1()
+    else:
+        e = math.expm1(-h)
+    return (h + e) / (h * -e)
+
+
+def sample_rsi(
+    model: Denoiser,
+    x: torch.Tensor,
+    sigmas: torch.Tensor,
+    *,
+    eta_max: float = 0.0,
+    s_noise: float = 1.0,
+    generator: Optional[torch.Generator] = None,
+    callback: Callback = None,
+    model_type: str = "ve",
+    shift: float = 1.0,
+    rsi_rate: float = 0.25,
+    rsi_trust: float = 1.0,
+    rsi_gate: bool = True,
+    breaks: tuple[int, ...] = (),
+    info: Optional[dict] = None,
+) -> torch.Tensor:
+    """RSI (Recursive Self-Improvement): deterministic self-tuning multistep
+    solver in λ-space. One evaluation per step.
+
+    Core: the exponential integrator of :func:`sample_dpmpp_2m_sde` with a
+    2M correction whose coefficient is clamped to ``[-rsi_trust, rsi_trust]``::
+
+        c_i = clamp(g · c_lin(h) · psi, -rsi_trust, rsi_trust)
+
+    where ``c_lin(h)`` is :func:`_rsi_c_lin` (1/2 as h→0, recovering the fixed
+    midpoint correction with ``g=1``). ``psi`` is :func:`_coherence_gate`
+    (the rho shrink with its ``1 - e^(-h)`` floor) when ``rsi_gate`` is on,
+    else 1.
+
+    ``g`` starts at 1.0 for each image and is learned online, per image: with
+    realized x0 slopes
+    ``u_i = (D_i − D_{i−1}) / h_{i−1}``, each step from the third evaluation
+    on projects the current slope onto the previous one
+    (``g_obs = <u_cur, u_prev> / ‖u_prev‖²``) and EMA-blends
+    ``g ← (1 − rsi_rate)·g + rsi_rate·g_obs``. Near-zero slopes are skipped.
+    ``g_obs`` is floored at 0, so ``g`` never goes negative and the correction
+    never flips sign.
+    When a flow schedule starts at σ=1, the slope across the offset first
+    interval (:func:`_offset_first_sigma_for_snr`) is never learned from.
+    ``breaks`` are steps whose x0 jumps because the denoiser changed between
+    ``sigmas[i-1]`` and ``sigmas[i]`` (the Anima pipeline passes the steps where
+    CFG or SLG switches on or off or frequency guidance takes over). The jump is
+    not a trend, so those steps take the plain base step and ``g`` skips the
+    slope into them.
+    No correction is applied on the first step (no history yet).
+
+    ``eta_max=0`` is deterministic. ``eta_max``, ``s_noise``, ``generator``,
+    ``model_type`` and ``shift`` mirror :func:`sample_cogent`; if
+    ``eta_max > 0`` the same σ-annealed ancestral noise is injected. ``info``
+    receives ``c_min``, ``c_max``, ``c_mean``, ``g`` (the batch mean) and
+    ``steps`` (the number of corrected steps).
+    """
+    if not 0.0 <= rsi_rate <= 1.0:
+        raise ValueError(f"rsi_rate must be in [0, 1], got {rsi_rate!r}")
+    if not rsi_trust >= 0.0:
+        raise ValueError(f"rsi_trust must be >= 0, got {rsi_trust!r}")
+    if len(sigmas) <= 1:
+        if info is not None:
+            info.update(c_min=0.0, c_max=0.0, c_mean=0.0, g=1.0, steps=0)
+        return x
+    s_in = x.new_ones([x.shape[0]])
+    lambda_fn = lambda sigma: _half_log_snr(sigma, model_type)
+    # The offset turns σ=1 into a λ-step of ~5, so the slope across it reads
+    # ~h0 times too small and the first g_obs ~h0 times too large.
+    first_offset = model_type == "flow" and bool(sigmas[0] >= 1)
+    sigmas = _offset_first_sigma_for_snr(sigmas, model_type, shift)
+    old_denoised, old_diff, old_slope = None, None, None
+    g = x.new_ones([x.shape[0]])
+    dims = tuple(range(1, x.ndim))
+    g_shape = (-1,) + (1,) * (x.ndim - 1)
+    h, h_last = None, None
+    c_min, c_max, c_sum, c_steps = math.inf, -math.inf, 0.0, 0
+    for i in range(len(sigmas) - 1):
+        sigma, sigma_next = sigmas[i], sigmas[i + 1]
+        denoised = model(x, sigma * s_in)
+        if callback is not None:
+            callback(i, sigma, x, denoised)
+        diff = None if old_denoised is None else denoised - old_denoised
+        if bool(sigma_next == 0):
+            x = denoised
+        else:
+            # σ-annealed ancestral fraction, as in cogent3.
+            sigma_frac = (float(sigma.clamp(max=1.0)) if model_type == "flow"
+                          else float(sigma / (1.0 + sigma)))
+            eta = eta_max * sigma_frac
+            lambda_s, lambda_t = lambda_fn(sigma), lambda_fn(sigma_next)
+            h = lambda_t - lambda_s
+            h_eta = h * (eta + 1)
+            alpha_t = sigma_next * lambda_t.exp()
+            x = sigma_next / sigma * (-h * eta).exp() * x + alpha_t * (-h_eta).expm1().neg() * denoised
+            if diff is not None and h_last is not None:
+                # Realized x0 slope over the interval just completed.
+                slope = diff / h_last
+                learn = i not in breaks and not (i == 1 and first_offset)
+                if learn and old_slope is not None:
+                    den = old_slope.pow(2).sum(dim=dims)
+                    # A reversed slope reads as no persistence: an unflagged x0 jump
+                    # (half-res exit, ...) can shrink g but never flip it.
+                    g_obs = ((slope * old_slope).sum(dim=dims) / den.clamp_min(1e-12)).clamp_min(0.0)
+                    g = torch.where(den > 1e-12, (1.0 - rsi_rate) * g + rsi_rate * g_obs, g)
+                old_slope = slope if learn else None
+                if i not in breaks:
+                    psi = _coherence_gate(diff, old_diff, h, reduce="all") if rsi_gate else 1.0
+                    c = (g.view(g_shape) * _rsi_c_lin(h) * psi).clamp(-rsi_trust, rsi_trust)
+                    rr = h_last / h
+                    x = x + c * alpha_t * (-h_eta).expm1().neg() * (1.0 / rr) * diff
+                    cf = c.detach()
+                    c_min = min(c_min, float(cf.min()))
+                    c_max = max(c_max, float(cf.max()))
+                    c_sum += float(cf.mean())
+                    c_steps += 1
+            if eta > 0 and s_noise > 0:
+                x = x + _noise_like(x, generator) * sigma_next * (-2 * h * eta).expm1().neg().sqrt() * s_noise
+        old_denoised, old_diff = denoised, diff
+        h_last = h
+    if info is not None:
+        if c_steps:
+            c_mean = c_sum / c_steps
+        else:
+            c_min = c_max = c_mean = 0.0
+        info.update(c_min=float(c_min), c_max=float(c_max), c_mean=float(c_mean),
+                    g=float(g.mean()), steps=c_steps)
+    return x
 
 
 # Particle counts of the registry reward samplers.
@@ -2944,6 +3088,7 @@ SAMPLERS: dict[str, Denoiser] = {
     "cogent3_pump_rate": partial(sample_cogent3, pump_strength=0.08, pump_h_ref=PUMP_H_REF),
     "cogent3_pump_onset": partial(sample_cogent3_onset, pump_strength=0.08, pump_h_ref=PUMP_H_REF),
     "cogent3_reward": partial(sample_cogent3_reward, k=REWARD_SAMPLERS["cogent3_reward"]),
+    "rsi": sample_rsi,
     "secant_anneal_reward": partial(sample_secant_anneal_reward, k=REWARD_SAMPLERS["secant_anneal_reward"]),
     "cogent3_pump_onset_reward": partial(sample_cogent3_onset_reward, pump_strength=0.08, pump_h_ref=PUMP_H_REF,
                                          k=REWARD_SAMPLERS["cogent3_pump_onset_reward"]),

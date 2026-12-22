@@ -69,7 +69,7 @@ _GENERATOR_SAMPLERS = {
     "secant", "secant_anneal", "secant_onset", "seeds_2", "seeds_3",
     "cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
     "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward",
-    "secant_onset_reward",
+    "secant_onset_reward", "rsi",
 }
 
 
@@ -79,6 +79,7 @@ class PipelineInfo:
 
     vae_decode_mode: str = "unknown"
     reward: "dict | None" = None   # cogent3_reward pick: k, pick, scores, score_step, score_sigma
+    rsi: "dict | None" = None      # rsi gain/c stats: c_min, c_max, c_mean, g, steps
 
 
 def img2img_start(steps: int, strength: float) -> int:

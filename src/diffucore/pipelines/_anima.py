@@ -54,6 +54,7 @@ _ANIMA_SAMPLERS = {
     "cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
     "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward",
     "secant_onset_reward",
+    "rsi",
 }
 _FLOW_AWARE_SAMPLERS = {
     "er_sde", "dpm_2_ancestral", "dpmpp_sde", "dpmpp_2m_sde", "dpmpp_2m_sde_heun",
@@ -63,6 +64,7 @@ _FLOW_AWARE_SAMPLERS = {
     "secant_onset", "sa_solver", "sa_solver_pece", "seeds_2", "seeds_3",
     "cogent3_reward", "secant_anneal_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward",
     "secant_onset_reward",
+    "rsi",
 }
 # "ddim_uniform" is omitted: it starts below σ_max, but the init here is pure
 # noise at σ_max == 1.
@@ -282,6 +284,24 @@ def _cfg_combine(v_cond, v_uncond, scale: float, fdg_low: float, sigma: float):
     return v - (scale * (1.0 - fdg_low)) * _fdg_lowpass(d.float()).to(d.dtype)
 
 
+def _cfg_breaks(sigmas, cfg_scale: float, lo: float, hi: float, fdg_low: float,
+                slg_layers: tuple[int, ...] = (), uncond_skip: tuple[int, ...] = (),
+                skip_lo: float = 0.0, skip_hi: float = 0.0) -> tuple[int, ...]:
+    """Steps whose x0 jumps because the guidance formula changed since the previous step:
+    CFG switching on or off (the ``lo < σ <= hi`` test the denoise closures use),
+    frequency-decoupled guidance taking over below ``ONSET_SIGMA`` (:func:`_cfg_combine`),
+    or SLG / uncond skip entering or leaving its window ``(skip_lo, skip_hi]``."""
+    def mode(s: float) -> tuple[int, bool]:
+        if cfg_scale == 1.0 or not lo < s <= hi:
+            cfg = 0
+        else:
+            cfg = 1 if fdg_low >= 1.0 or s >= ONSET_SIGMA else 2
+        return cfg, skip_lo < s <= skip_hi and bool(slg_layers or (uncond_skip and cfg))
+
+    modes = [mode(float(s)) for s in sigmas[:-1]]
+    return tuple(i for i in range(1, len(modes)) if modes[i] != modes[i - 1])
+
+
 def _anima_fdg(fdg_low: float) -> float:
     """Validated coarse-guidance factor (1 = plain CFG)."""
     fdg_low = float(fdg_low)
@@ -486,6 +506,9 @@ def anima_text_to_image(
     scheduler: str = "flow",
     curvature: float = 0.25,
     eta_max: float = 1.0,
+    rsi_rate: float = 0.25,
+    rsi_trust: float = 1.0,
+    rsi_gate: bool = True,
     gate_reduce: str = "all",
     beta_alpha: float = 0.6,
     beta_beta: float = 0.6,
@@ -682,6 +705,7 @@ def anima_text_to_image(
                                                                          reference_sigma_min))
             run = _lowres_backbone(run, lowres_sigma, lowres_calibrated)
             reward_info = None
+            rsi_info = None
             if sampler == "euler":
                 total = len(sigmas) - 1
                 with _step_progress(total, progress_callback, preview_callback) as on_step:
@@ -762,6 +786,13 @@ def anima_text_to_image(
                 if sampler in ("cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                                "cogent3_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward"):
                     kwargs["gate_reduce"] = gate_reduce
+                if sampler == "rsi":
+                    rsi_info = kwargs["info"] = {}
+                    kwargs["rsi_rate"] = rsi_rate
+                    kwargs["rsi_trust"] = rsi_trust
+                    kwargs["rsi_gate"] = rsi_gate
+                    kwargs["breaks"] = _cfg_breaks(sigmas, cfg_scale, cfg_lo, cfg_hi, fdg_low,
+                                                   slg_layers, uncond_skip, skip_lo, skip_hi)
                 total, done = len(sigmas) - 1, [0]
                 if sampler in REWARD_SAMPLERS:
                     # Progress counts every particle step plus the winner's remaining ones, so it
@@ -789,7 +820,7 @@ def anima_text_to_image(
             z = model.vae.process_out(x.to(policy.vae_dtype))
             image, decode_mode = vae_decode_safe(model.vae, z, policy)
         image = _to_pil(image)
-        info = PipelineInfo(vae_decode_mode=decode_mode, reward=reward_info or None)
+        info = PipelineInfo(vae_decode_mode=decode_mode, reward=reward_info or None, rsi=rsi_info)
         return (image, info) if return_info else image
 
 
@@ -818,6 +849,9 @@ def anima_img2img(
     seed: int | None = None,
     curvature: float = 0.25,
     eta_max: float = 1.0,
+    rsi_rate: float = 0.25,
+    rsi_trust: float = 1.0,
+    rsi_gate: bool = True,
     gate_reduce: str = "all",
     beta_alpha: float = 0.6,
     beta_beta: float = 0.6,
@@ -1013,6 +1047,14 @@ def anima_img2img(
             if sampler in ("cogent", "cogent3", "cogent3_pump", "cogent3_pump_rate", "cogent3_pump_onset",
                            "cogent3_reward", "cogent3_pump_onset_reward", "cogent3_pump_rate_reward"):
                 kwargs["gate_reduce"] = gate_reduce
+            rsi_info = None
+            if sampler == "rsi":
+                rsi_info = kwargs["info"] = {}
+                kwargs["rsi_rate"] = rsi_rate
+                kwargs["rsi_trust"] = rsi_trust
+                kwargs["rsi_gate"] = rsi_gate
+                kwargs["breaks"] = _cfg_breaks(sigmas, cfg_scale, cfg_lo, cfg_hi, fdg_low,
+                                               slg_layers, uncond_skip, skip_lo, skip_hi)
             with _step_progress(len(sigmas) - 1, progress_callback, preview_callback) as on_step:
                 x = get_sampler(sampler)(denoise, x.float(), sigmas, callback=on_step, **kwargs)
 
@@ -1032,7 +1074,7 @@ def anima_img2img(
             out = np.where(keep[..., None], original, np.asarray(image))
             image = Image.fromarray(out.astype(np.uint8))
 
-        info = PipelineInfo(vae_decode_mode=decode_mode)
+        info = PipelineInfo(vae_decode_mode=decode_mode, rsi=rsi_info)
         return (image, info) if return_info else image
 
 
