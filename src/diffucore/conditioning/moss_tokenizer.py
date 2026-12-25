@@ -17,6 +17,8 @@ from typing import Optional
 import torch
 from tokenizers import Regex, Tokenizer, pre_tokenizers
 
+from .emphasis import unescape_parens
+
 _QWEN35_VOCAB = Path(__file__).with_name("qwen35_tokenizer.json")
 # Qwen3.5-9B's tokenizer.json splits on ``\p{L}+``; the vendored file (same
 # vocab and merges) has ``[\p{L}\p{M}]+``, which keeps combining marks (Thai,
@@ -47,5 +49,5 @@ class MossTokenizer:
             ])
 
     def __call__(self, prompt: str) -> MossTokenized:
-        ids = self._tok.encode(render_prompt(prompt)).ids
+        ids = self._tok.encode(render_prompt(unescape_parens(prompt))).ids
         return MossTokenized(torch.tensor([ids[:MAX_LENGTH]], dtype=torch.long), len(ids) > MAX_LENGTH)

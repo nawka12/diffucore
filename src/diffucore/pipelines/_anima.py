@@ -92,6 +92,15 @@ def _qwen_encode(qwen3, ids, mask, device, dtype):
     return out.to(dtype)
 
 
+def _text_context(backbone, hidden: torch.Tensor, tok) -> torch.Tensor:
+    """The DiT's text context for one tokenized prompt, its emphasis applied (as ComfyUI:
+    each token's adapter output is scaled by its weight)."""
+    weights = tok.t5_weights
+    return backbone.preprocess_text_embeds(
+        hidden, tok.t5_ids.to(hidden.device),
+        t5xxl_weights=None if weights is None else weights.to(hidden))
+
+
 def _to_pil(img: torch.Tensor) -> Image.Image:
     img = ((img.clamp(-1, 1) + 1) * 127.5).round().clamp(0, 255).to(torch.uint8)
     return Image.fromarray(img[0].permute(1, 2, 0).cpu().numpy())
@@ -644,9 +653,6 @@ def anima_text_to_image(
                 uncond_hidden = _qwen_encode(model.text_encoder, uncond_tok.qwen_ids, uncond_tok.qwen_mask, device, dtype)
                 del qwen_dtype
 
-            cond_t5 = cond_tok.t5_ids.to(device)
-            uncond_t5 = uncond_tok.t5_ids.to(device)
-
         # 3. σ schedule, init noise
         sched_shift = shift
         if scheduler == "flow":
@@ -699,8 +705,8 @@ def anima_text_to_image(
             # cache on a hit) and feed the DiT the prepared context.
             if cached_ctx is None:
                 with fp32_accumulation():
-                    cond_ctx = backbone.preprocess_text_embeds(cond_hidden, cond_t5)
-                    uncond_ctx = backbone.preprocess_text_embeds(uncond_hidden, uncond_t5)
+                    cond_ctx = _text_context(backbone, cond_hidden, cond_tok)
+                    uncond_ctx = _text_context(backbone, uncond_hidden, uncond_tok)
                 if cache is not None:
                     cache.put(cache_key, {"cond_ctx": cond_ctx.detach().to("cpu"),
                                           "uncond_ctx": uncond_ctx.detach().to("cpu")})
@@ -932,8 +938,6 @@ def anima_img2img(
             with staged([model.text_encoder], device, policy.offload_idle):
                 cond_hidden = _qwen_encode(model.text_encoder, cond_tok.qwen_ids, cond_tok.qwen_mask, device, dtype)
                 uncond_hidden = _qwen_encode(model.text_encoder, uncond_tok.qwen_ids, uncond_tok.qwen_mask, device, dtype)
-            cond_t5 = cond_tok.t5_ids.to(device)
-            uncond_t5 = uncond_tok.t5_ids.to(device)
 
         # 2. σ schedule, ComfyUI's denoise convention (Anima's reference): build
         # at int(steps/strength) and keep the last steps + 1, so strength < 1
@@ -1000,8 +1004,8 @@ def anima_img2img(
             # Adapter once per generation, cached across repeats (shared with t2i).
             if cached_ctx is None:
                 with fp32_accumulation():
-                    cond_ctx = backbone.preprocess_text_embeds(cond_hidden, cond_t5)
-                    uncond_ctx = backbone.preprocess_text_embeds(uncond_hidden, uncond_t5)
+                    cond_ctx = _text_context(backbone, cond_hidden, cond_tok)
+                    uncond_ctx = _text_context(backbone, uncond_hidden, uncond_tok)
                 if cache is not None:
                     cache.put(cache_key, {"cond_ctx": cond_ctx.detach().to("cpu"),
                                           "uncond_ctx": uncond_ctx.detach().to("cpu")})
@@ -1128,8 +1132,6 @@ def anima_calibrate_oss(
         with staged([model.text_encoder], device, policy.offload_idle):
             cond_hidden = _qwen_encode(model.text_encoder, cond_tok.qwen_ids, cond_tok.qwen_mask, device, dtype)
             uncond_hidden = _qwen_encode(model.text_encoder, uncond_tok.qwen_ids, uncond_tok.qwen_mask, device, dtype)
-        cond_t5 = cond_tok.t5_ids.to(device)
-        uncond_t5 = uncond_tok.t5_ids.to(device)
 
         h_lat, w_lat = height // 8, width // 8
         gen = torch.Generator(device=device).manual_seed(seed)
@@ -1142,8 +1144,8 @@ def anima_calibrate_oss(
         with staged([backbone], device, policy.offload_unet), torch.inference_mode():
             # Adapter once per calibration.
             with fp32_accumulation():
-                cond_ctx = backbone.preprocess_text_embeds(cond_hidden, cond_t5)
-                uncond_ctx = backbone.preprocess_text_embeds(uncond_hidden, uncond_t5)
+                cond_ctx = _text_context(backbone, cond_hidden, cond_tok)
+                uncond_ctx = _text_context(backbone, uncond_hidden, uncond_tok)
 
             def denoise(x_in, sigma_b):
                 x_5d = x_in.to(dtype).unsqueeze(2)
@@ -1201,8 +1203,6 @@ def anima_calibrate_teacache(
         with staged([model.text_encoder], device, policy.offload_idle):
             cond_hidden = _qwen_encode(model.text_encoder, cond_tok.qwen_ids, cond_tok.qwen_mask, device, dtype)
             uncond_hidden = _qwen_encode(model.text_encoder, uncond_tok.qwen_ids, uncond_tok.qwen_mask, device, dtype)
-        cond_t5 = cond_tok.t5_ids.to(device)
-        uncond_t5 = uncond_tok.t5_ids.to(device)
 
         sigmas = flow_matching_schedule(steps, shift=shift, device=device, dtype=torch.float32)
         h_lat, w_lat = height // 8, width // 8
@@ -1218,8 +1218,8 @@ def anima_calibrate_teacache(
         with staged([backbone], device, policy.offload_unet), torch.inference_mode():
             # Adapter once per calibration.
             with fp32_accumulation():
-                cond_ctx = backbone.preprocess_text_embeds(cond_hidden, cond_t5)
-                uncond_ctx = backbone.preprocess_text_embeds(uncond_hidden, uncond_t5)
+                cond_ctx = _text_context(backbone, cond_hidden, cond_tok)
+                uncond_ctx = _text_context(backbone, uncond_hidden, uncond_tok)
             total = len(sigmas) - 1
             with _step_progress(total, progress_callback) as on_step:
                 for i in range(total):

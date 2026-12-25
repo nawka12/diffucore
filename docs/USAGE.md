@@ -16,6 +16,10 @@ supported models, and performance numbers. For install and status, see the
   inpaint model), so masked edits follow the base model's denoise.
 - **Long prompt weighting (LPW) on SDXL**: A1111-style attention syntax
   (`(word:1.3)`, `(word)`, `[word]`) and prompts beyond CLIP's 77-token limit.
+- **Prompt syntax on the DiT families**: `\(` and `\)` are read as plain parens, as
+  the danbooru tag was trained (type `\\(` to keep a literal backslash). Anima also
+  takes `(tag:1.3)`, which scales that tag's rows of the text context; bare parens
+  never mean emphasis there.
 - **Checkpoint types auto-detected**: epsilon and v-prediction, with
   zero-terminal-SNR (ZTSNR) + CFG-rescale handled for you.
 - **LoRA & LoKr** adapters fuse into the weights at load time (kohya/A1111,

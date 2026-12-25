@@ -16,6 +16,8 @@ from typing import Optional
 import torch
 from tokenizers import Tokenizer
 
+from .emphasis import unescape_parens
+
 _QWEN_VOCAB = Path(__file__).with_name("qwen3_tokenizer.json")
 
 PREFIX = ("<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, "
@@ -38,6 +40,6 @@ class Krea2Tokenizer:
         self._suffix = self._tok.encode(SUFFIX).ids
 
     def __call__(self, prompt: str) -> Krea2Tokenized:
-        ids = self._tok.encode(PREFIX + prompt).ids
+        ids = self._tok.encode(PREFIX + unescape_parens(prompt)).ids
         keep = MAX_LENGTH + PREFIX_TOKENS - len(self._suffix)
         return Krea2Tokenized(torch.tensor([ids[:keep] + self._suffix], dtype=torch.long), len(ids) > keep)

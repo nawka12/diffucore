@@ -18,6 +18,7 @@ import torch
 from tokenizers import Tokenizer
 
 from . import CLIPTokenizer
+from .emphasis import unescape_parens
 
 _T5_VOCAB = Path(__file__).with_name("t5_tokenizer.json")
 _QWEN_VOCAB = Path(__file__).with_name("qwen3_tokenizer.json")
@@ -54,6 +55,7 @@ class FluxTokenizer:
         self._t5: Optional[Tokenizer] = None
 
     def __call__(self, prompt: str, t5_min_length: int = 256) -> FluxTokenized:
+        prompt = unescape_parens(prompt)
         clip_ids = self.clip.encode(prompt).unsqueeze(0)  # [1, 77]
         if self._t5 is None:
             self._t5 = Tokenizer.from_file(self.t5_path)
@@ -101,7 +103,7 @@ class Flux2Tokenizer:
                     "Klein uses the vendored Qwen vocab, Dev needs Mistral's tokenizer.json"
                 )
             self._tok = Tokenizer.from_file(self._path)
-        text = self.template.format(prompt)
+        text = self.template.format(unescape_parens(prompt))
         self._tok.no_truncation()
         if self.min_length > 1:
             self._tok.enable_padding(length=self.min_length, pad_id=self.pad_id, pad_token="<pad>")

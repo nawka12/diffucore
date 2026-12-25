@@ -12,6 +12,8 @@ from typing import Optional
 import torch
 from tokenizers import Tokenizer
 
+from .emphasis import parse_emphasis, token_weights
+
 # Anima's pad token in Qwen2.5 vocab (``<|endoftext|>``).
 QWEN_PAD_ID = 151643
 
@@ -32,10 +34,12 @@ class AnimaTokenized:
         qwen_ids:   LongTensor (1, L_q)  Qwen2.5 BPE
         qwen_mask:  LongTensor (1, L_q)  1 = real token, 0 = pad
         t5_ids:     LongTensor (1, L_t)  T5 BPE
+        t5_weights: FloatTensor (1, L_t, 1)  ``(text:1.3)`` weights; None = no emphasis
     """
     qwen_ids: torch.Tensor
     qwen_mask: torch.Tensor
     t5_ids: torch.Tensor
+    t5_weights: Optional[torch.Tensor] = None
 
 
 class AnimaTokenizer:
@@ -65,8 +69,10 @@ class AnimaTokenizer:
 
     def __call__(self, prompt: str, max_length: int = 512) -> AnimaTokenized:
         self._ensure_loaded(max_length)
-        q = self._qwen.encode(prompt)
-        t = self._t5.encode(prompt)
+        text, char_weights = parse_emphasis(prompt)
+        q = self._qwen.encode(text)
+        t = self._t5.encode(text)
+        weights = token_weights(t.offsets, char_weights)
         q_ids, q_mask = q.ids, q.attention_mask
         if not q_ids:
             # As ComfyUI (min_length=1, masked <|endoftext|> pad); zero tokens
@@ -76,4 +82,6 @@ class AnimaTokenizer:
             qwen_ids=torch.tensor([q_ids], dtype=torch.long),
             qwen_mask=torch.tensor([q_mask], dtype=torch.long),
             t5_ids=torch.tensor([t.ids], dtype=torch.long),
+            t5_weights=(torch.tensor(weights, dtype=torch.float32).view(1, -1, 1)
+                        if any(w != 1.0 for w in weights) else None),
         )

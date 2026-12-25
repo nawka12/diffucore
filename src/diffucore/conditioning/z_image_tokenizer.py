@@ -17,6 +17,8 @@ from typing import Optional
 import torch
 from tokenizers import Tokenizer
 
+from .emphasis import unescape_parens
+
 _QWEN_VOCAB = Path(__file__).with_name("qwen3_tokenizer.json")
 
 MAX_LENGTH = 512
@@ -37,5 +39,5 @@ class ZImageTokenizer:
         self._tok = Tokenizer.from_file(str(path or _QWEN_VOCAB))
 
     def __call__(self, prompt: str) -> ZImageTokenized:
-        ids = self._tok.encode(render_prompt(prompt)).ids
+        ids = self._tok.encode(render_prompt(unescape_parens(prompt))).ids
         return ZImageTokenized(torch.tensor([ids[:MAX_LENGTH]], dtype=torch.long), len(ids) > MAX_LENGTH)
