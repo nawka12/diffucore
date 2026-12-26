@@ -645,11 +645,25 @@ def _moss_te_layout(te_path: str) -> tuple[str, int]:
     raise ValueError(f"{te_path!r} has no language model (no {_MOSS_TE_LEAF}); MOSS-Image needs Qwen3.5-9B")
 
 
+def _load_qwen35_state(encoder: Qwen35TextEncoder, sd: dict, dtype: torch.dtype) -> int:
+    """Strict-load ``sd`` (bf16 or ComfyUI INT8 ConvRot) into a meta-built Qwen3.5.
+    An int8 ``embed_tokens`` stays int8, its rows dequantized to ``dtype`` per
+    lookup. Returns the number of int8 linears."""
+    int8 = int8_layers(sd)
+    group = int8.pop("embed_tokens", None)
+    if group is not None:
+        sd = adopt_int8_embedding(encoder, sd, "embed_tokens", group)
+        encoder.embed_tokens.out_dtype = dtype
+    if int8:
+        sd = adopt_int8_layers(encoder, sd, int8)
+    encoder.load_state_dict(sd, strict=True, assign=True)
+    return len(int8)
+
+
 def _moss_text_encoder(te_path: str, prefix: str, policy: DevicePolicy, _stage=print):
     """Qwen3.5-9B's language model as :class:`Qwen35TextEncoder` (bf16 or ComfyUI
     INT8 ConvRot file) and its state dict. The vision tower, MTP head and
-    lm_head are filtered out before they are read. An int8 ``embed_tokens``
-    stays int8 (rows are dequantized per lookup)."""
+    lm_head are filtered out before they are read."""
     def keep(k: str) -> bool:
         return k.startswith(prefix) and not k[len(prefix):].startswith(_MOSS_TE_DROP)
 
@@ -660,20 +674,13 @@ def _moss_text_encoder(te_path: str, prefix: str, policy: DevicePolicy, _stage=p
         raise ValueError("the text encoder is not a Qwen3.5 hybrid (no Gated DeltaNet layers); "
                          "MOSS-Image needs Qwen3.5-9B")
     encoder = _build(Qwen35TextEncoder, Qwen35Config.from_state_dict(sd))
-    int8 = int8_layers(sd)
-    group = int8.pop("embed_tokens", None)
-    if group is not None:
-        sd = adopt_int8_embedding(encoder, sd, "embed_tokens", group)
-        encoder.embed_tokens.out_dtype = policy.compute_dtype
-    if int8:
-        sd = adopt_int8_layers(encoder, sd, int8)
-    encoder.load_state_dict(sd, strict=True, assign=True)
+    int8 = _load_qwen35_state(encoder, sd, policy.compute_dtype)
     if int8 and not int8_fast_available(policy.device):
         _stage(f"INT8 text encoder without a fast int8 path here (needs CUDA sm75+ and Triton): "
-               f"dequantizing {len(int8)} layers")
+               f"dequantizing {int8} layers")
         dequantize_linears(encoder, policy.compute_dtype, policy.device if policy.device.type == "cuda" else None)
     elif int8:
-        _stage(f"INT8 text encoder: {len(int8)} int8 layers")
+        _stage(f"INT8 text encoder: {int8} int8 layers")
     return encoder, sd
 
 

@@ -8,8 +8,9 @@ encoder (32 layers, hidden 2560, a projection head to 1024) and the 0.8B base
 Qwen3-0.6B.
 
 The math follows the Qwen3.5 text model in Hugging Face transformers
-(``models/qwen3_5/modeling_qwen3_5.py``, Apache-2.0), text-only, no KV cache.
-Parameter names mirror the checkpoint so the backbone strict-loads. The 4B
+(``models/qwen3_5/modeling_qwen3_5.py``, Apache-2.0), text-only. Encoding runs
+without a cache; :meth:`Qwen35TextEncoder.decode` keeps one to write text (the
+prompt enhancer). Parameter names mirror the checkpoint so the backbone strict-loads. The 4B
 projection head (``norm.0/1/3`` with :class:`ExpRMSNorm`) comes from
 ``GumGum10/comfyui-qwen35-anima`` (MIT).
 
@@ -149,14 +150,15 @@ class ExpRMSNorm(nn.Module):
         return (torch.exp(self.weight.float()) * x).to(in_dtype)
 
 
-def _rope_cos_sin(rot_dim: int, seq_len: int, theta: float, device, dtype):
-    """RoPE tables of shape ``(1, 1, seq_len, rot_dim)`` for [B, H, T, D] q/k.
+def _rope_cos_sin(rot_dim: int, seq_len: int, theta: float, device, dtype, start: int = 0):
+    """RoPE tables of shape ``(1, 1, seq_len, rot_dim)`` for [B, H, T, D] q/k
+    at positions ``start``...
 
     Text-only: the three mrope position streams are equal, so the interleaved
     mrope reduces to plain RoPE over the first ``rot_dim`` channels.
     """
     inv_freq = 1.0 / (theta ** (torch.arange(0, rot_dim, 2, device=device, dtype=torch.float32) / rot_dim))
-    t = torch.arange(seq_len, device=device, dtype=torch.float32)
+    t = torch.arange(start, start + seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(t, inv_freq)                 # (T, rot/2)
     emb = torch.cat([freqs, freqs], dim=-1)          # (T, rot)
     cos = emb.cos()[None, None].to(dtype)
@@ -175,7 +177,7 @@ def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(-1, keepdim=True) + eps)
 
 
-def _chunk_gated_delta_rule(q, k, v, g, beta, chunk_size: int = 64):
+def _chunk_gated_delta_rule(q, k, v, g, beta, chunk_size: int = 64, cache: dict | None = None):
     """Gated delta rule, chunked (the reference's ``torch_chunk_gated_delta_rule``
     with a triangular solve in place of its row-by-row loop).
 
@@ -183,6 +185,7 @@ def _chunk_gated_delta_rule(q, k, v, g, beta, chunk_size: int = 64):
     with q, k L2-normalized and q scaled by ``1/sqrt(d_k)``. Always fp32.
 
     q, k: (B, T, H, Dk);  v: (B, T, H, Dv);  g, beta: (B, T, H) -> (B, T, H, Dv)
+    ``cache`` gets the final ``S``, for :func:`_delta_rule_step`.
     """
     in_dtype = q.dtype
     q, k = _l2norm(q.float()), _l2norm(k.float())
@@ -216,8 +219,20 @@ def _chunk_gated_delta_rule(q, k, v, g, beta, chunk_size: int = 64):
         out[:, :, i] = (q_i * g[:, :, i, :, None].exp()) @ state + attn @ v_new
         state = (state * g[:, :, i, -1, None, None].exp()
                  + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new)
+    if cache is not None:
+        cache["state"] = state
     out = out.reshape(B, H, -1, out.shape[-1])[:, :, :T]
     return out.transpose(1, 2).contiguous().to(in_dtype)
+
+
+def _delta_rule_step(q, k, v, g, beta, cache: dict):
+    """:func:`_chunk_gated_delta_rule` for one more token (T = 1), updating
+    ``cache["state"]`` in place."""
+    q, k, v, g, beta = (x[:, 0] for x in (_l2norm(q.float()), _l2norm(k.float()), v.float(), g, beta.float()))
+    state = cache["state"].mul_(g.exp()[..., None, None])
+    delta = (v - (k[..., None, :] @ state)[..., 0, :]) * beta[..., None]
+    state.addcmul_(k[..., None], delta[..., None, :])
+    return ((q * q.shape[-1] ** -0.5)[..., None, :] @ state).transpose(1, 2)
 
 
 class GatedDeltaNet(nn.Module):
@@ -250,13 +265,23 @@ class GatedDeltaNet(nn.Module):
         self.A_log = nn.Parameter(torch.zeros(self.num_v_heads))
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
 
-    def forward(self, x: torch.Tensor, keep: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, keep: torch.Tensor | None = None,
+                cache: dict | None = None) -> torch.Tensor:
         if keep is not None:
             x = x * keep                                  # padded positions feed nothing
         B, L, _ = x.shape
         z = self.in_proj_z(x).reshape(B, L, self.num_v_heads, self.head_v_dim)
         mixed = self.in_proj_qkv(x).transpose(1, 2)
-        mixed = F.silu(self.conv1d(mixed)[..., :L]).transpose(1, 2)
+        if cache is None:
+            mixed = self.conv1d(mixed)[..., :L]
+        else:
+            # The previous tokens' columns take the place of the zero padding on the left.
+            past = cache.get("conv")
+            pad = self.conv1d.padding[0]
+            mixed = F.pad(mixed, (pad, 0)) if past is None else torch.cat([past, mixed], dim=-1)
+            cache["conv"] = mixed[..., -pad:].clone()   # a view would keep the whole prompt's columns
+            mixed = F.conv1d(mixed, self.conv1d.weight, groups=self.conv1d.groups)
+        mixed = F.silu(mixed).transpose(1, 2)
 
         q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         q = q.reshape(B, L, self.num_k_heads, self.head_k_dim)
@@ -269,7 +294,10 @@ class GatedDeltaNet(nn.Module):
         if rep > 1:
             q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
 
-        y = _chunk_gated_delta_rule(q, k, v, g, beta)
+        if cache and "state" in cache:
+            y = _delta_rule_step(q, k, v, g, beta, cache).to(x.dtype)
+        else:
+            y = _chunk_gated_delta_rule(q, k, v, g, beta, cache=cache)
         y = self.norm(y.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
         return self.out_proj(y.reshape(B, L, -1))
 
@@ -293,7 +321,7 @@ class GatedSelfAttention(nn.Module):
         self.q_norm = Qwen35RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
         self.k_norm = Qwen35RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
 
-    def forward(self, x, cos, sin, attn_mask):
+    def forward(self, x, cos, sin, attn_mask, cache: dict | None = None):
         B, L, _ = x.shape
         # q and gate interleave per head: (.., H, 2·head_dim) -> halves.
         q, gate = self.q_proj(x).view(B, L, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
@@ -304,11 +332,15 @@ class GatedSelfAttention(nn.Module):
 
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
+        if cache is not None:
+            if "k" in cache:
+                k, v = torch.cat([cache["k"], k], dim=2), torch.cat([cache["v"], v], dim=2)
+            cache["k"], cache["v"] = k, v
         k = k.repeat_interleave(self.gqa, dim=1)
         v = v.repeat_interleave(self.gqa, dim=1)
 
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None)
+            q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None and L > 1)
         )
         out = out.transpose(1, 2).reshape(B, L, self.num_heads * self.head_dim)
         out = out * torch.sigmoid(gate)
@@ -344,12 +376,12 @@ class HybridBlock(nn.Module):
             self.post_attention_layernorm = Qwen35RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
             self.mlp = _MLP(cfg)
 
-    def forward(self, x, cos, sin, attn_mask, keep=None):
+    def forward(self, x, cos, sin, attn_mask, keep=None, cache=None):
         h = self.input_layernorm(x)
         if self.use_ssm:
-            x = x + self.linear_attn(h, keep)
+            x = x + self.linear_attn(h, keep, cache)
         else:
-            x = x + self.self_attn(h, cos, sin, attn_mask)
+            x = x + self.self_attn(h, cos, sin, attn_mask, cache)
         if self.has_mlp:
             x = x + self.mlp(self.post_attention_layernorm(x))
         return x
@@ -411,6 +443,18 @@ class Qwen35TextEncoder(nn.Module):
             if i + 1 in caps:
                 out[i + 1] = x
         return x, out
+
+    def decode(self, input_ids: torch.Tensor, pos: int, cache: list[dict]) -> torch.Tensor:
+        """Final-norm hidden state ``(B, hidden)`` of the last of ``input_ids``, which
+        sit at positions ``pos``... ``cache`` is a dict per layer, empty for the
+        prompt (``pos`` 0) and passed again with each next token (one per call)."""
+        cfg = self.cfg
+        x = self.embed_tokens(input_ids)
+        cos, sin = _rope_cos_sin(int(cfg.head_dim * cfg.partial_rotary_factor), input_ids.shape[1],
+                                 cfg.rope_theta, x.device, x.dtype, start=pos)
+        for layer, c in zip(self.layers, cache):
+            x = layer(x, cos, sin, None, cache=c)
+        return self.norm(x[:, -1])
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
         x, _ = self.run_layers(self.embed_tokens(input_ids), 0, len(self.layers), attention_mask)
