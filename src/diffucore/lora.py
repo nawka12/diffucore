@@ -156,10 +156,9 @@ def _fuse(path: str, multiplier: float, targets, base, anima_depth: int | None =
         if target is None:
             unmatched.append(name)          # no such layer (e.g. wrong-arch file)
             continue
-        weight, row_start, row_end = target
-        int8 = weight if isinstance(weight, Int8Linear) else None
-        if int8 is not None:
-            weight = int8.weight
+        module, attr, row_start, row_end = target
+        int8 = module if isinstance(module, Int8Linear) else None
+        weight = getattr(module, attr).data
         view = weight if row_start is None else weight[row_start:row_end]
         # Compose on the weight's device: the fp32 up@down / kron is ~4x slower
         # on the CPU, plus an fp32 host-to-device copy of every full delta.
@@ -168,9 +167,9 @@ def _fuse(path: str, multiplier: float, targets, base, anima_depth: int | None =
         if delta is None:
             unmatched.append(name)          # unsupported factorization (e.g. Tucker)
             continue
-        _snapshot(base, weight)
+        _snapshot(base, module, attr)
         if int8 is not None:
-            _snapshot(base, int8.scale_bits)
+            _snapshot(base, int8, "scale_bits")
             int8.add_delta_(delta, lora_seed(name, path))
         else:
             with torch.no_grad():
@@ -210,25 +209,27 @@ def _refuse(bundle) -> None:
         _fuse(path, multiplier, targets, state["base"], depth)
 
 
-def _snapshot(base, weight) -> None:
-    """Save a pristine CPU copy of ``weight`` on first touch, keyed by storage
-    address (``.data`` returns a new object each access). bigG's shared
-    ``in_proj_weight`` is snapshotted once."""
-    key = weight.data_ptr()
+def _snapshot(base, module, attr) -> None:
+    """Save a pristine CPU copy of ``module.<attr>`` on first touch. Keyed by the
+    owner, not the storage: offload staging and ``parked_on_cpu`` give a weight
+    new storage while a LoRA is fused. bigG's shared ``in_proj_weight`` is
+    snapshotted once."""
+    key = (id(module), attr)
     if key not in base:
-        base[key] = (weight, weight.detach().to(_CPU, copy=True))
+        base[key] = (module, attr, getattr(module, attr).detach().to(_CPU, copy=True))
 
 
 def _restore(base) -> None:
     """Write every snapshotted weight back to its pristine values, in place."""
     with torch.no_grad():
-        for weight, snapshot in base.values():
+        for module, attr, snapshot in base.values():
+            weight = getattr(module, attr).data
             weight.copy_(snapshot.to(weight.device, weight.dtype))
 
 
 def _lora_state(bundle) -> dict:
     """The bundle's LoRA bookkeeping, ``{"stack": [(path, multiplier), ...],
-    "base": {data_ptr: (weight, cpu_snapshot)}}``, created on first use."""
+    "base": {(id(module), attr): (module, attr, cpu_snapshot)}}``, created on first use."""
     state = getattr(bundle, "_lora_state", None)
     if state is None:
         state = {"stack": [], "base": {}}
@@ -294,10 +295,10 @@ def _compose_lokr(factors, multiplier, shape):
     return torch.kron(w1, w2).reshape(shape) * scale
 
 
-def _build_targets(bundle) -> dict[str, tuple[torch.Tensor, int | None, int | None]]:
-    """Map kohya module names to ``(weight, row_start, row_end)``; the row slice
+def _build_targets(bundle) -> dict[str, tuple[nn.Module, str, int | None, int | None]]:
+    """Map kohya module names to ``(module, attr, row_start, row_end)``; the row slice
     addresses bigG's fused ``in_proj_weight``."""
-    targets: dict[str, tuple[torch.Tensor, int | None, int | None]] = {}
+    targets: dict[str, tuple[nn.Module, str, int | None, int | None]] = {}
 
     backbone = _eager(bundle.backbone)
     if getattr(bundle.spec, "architecture", None) == "anima":
@@ -317,19 +318,13 @@ def _build_targets(bundle) -> dict[str, tuple[torch.Tensor, int | None, int | No
     return targets
 
 
-def _target_weight(module):
-    """A layer's fusable weight; an :class:`Int8Linear` is its own target
-    (re-quantized on fuse)."""
-    return module if isinstance(module, Int8Linear) else module.weight.data
-
-
 def _add_module_targets(targets, model, prefixes) -> None:
     """Register every Linear/Conv2d weight under ``<prefix><dotted_name_as_>``."""
     for name, module in model.named_modules():
         if isinstance(module, (nn.Linear, nn.Conv2d, Int8Linear)):
             mangled = name.replace(".", "_")
             for prefix in prefixes:
-                targets[prefix + mangled] = (_target_weight(module), None, None)
+                targets[prefix + mangled] = (module, "weight", None, None)
 
 
 def _add_dotted_targets(targets, model, prefix) -> None:
@@ -337,23 +332,22 @@ def _add_dotted_targets(targets, model, prefix) -> None:
     Anima/DiT convention."""
     for name, module in model.named_modules():
         if isinstance(module, (nn.Linear, nn.Conv2d, Int8Linear)):
-            targets[prefix + name] = (_target_weight(module), None, None)
+            targets[prefix + name] = (module, "weight", None, None)
 
 
 def _add_bigg_targets(targets, model, prefix) -> None:
     """OpenCLIP bigG: map kohya's HF-style split q/k/v keys onto its fused
     ``in_proj_weight`` and ``transformer.resblocks`` layout."""
     for i, block in enumerate(model.transformer.resblocks):
-        in_proj = block.attn.in_proj_weight.data  # [3*width, width], rows q|k|v
-        width = in_proj.shape[1]
+        width = block.attn.in_proj_weight.shape[1]  # [3*width, width], rows q|k|v
         attn = f"{prefix}text_model_encoder_layers_{i}_self_attn_"
-        targets[attn + "q_proj"] = (in_proj, 0, width)
-        targets[attn + "k_proj"] = (in_proj, width, 2 * width)
-        targets[attn + "v_proj"] = (in_proj, 2 * width, 3 * width)
-        targets[attn + "out_proj"] = (block.attn.out_proj.weight.data, None, None)
+        targets[attn + "q_proj"] = (block.attn, "in_proj_weight", 0, width)
+        targets[attn + "k_proj"] = (block.attn, "in_proj_weight", width, 2 * width)
+        targets[attn + "v_proj"] = (block.attn, "in_proj_weight", 2 * width, 3 * width)
+        targets[attn + "out_proj"] = (block.attn.out_proj, "weight", None, None)
         mlp = f"{prefix}text_model_encoder_layers_{i}_mlp_"
-        targets[mlp + "fc1"] = (block.mlp.c_fc.weight.data, None, None)
-        targets[mlp + "fc2"] = (block.mlp.c_proj.weight.data, None, None)
+        targets[mlp + "fc1"] = (block.mlp.c_fc, "weight", None, None)
+        targets[mlp + "fc2"] = (block.mlp.c_proj, "weight", None, None)
 
 
 def _is_krea2(bundle) -> bool:

@@ -13,9 +13,11 @@ from safetensors.torch import save_file
 from diffucore.bundle import ModelBundle
 from diffucore.loading import ModelSpec
 from diffucore.lora import apply_lora, clear_loras, remove_lora
+from diffucore.models._int8 import Int8Linear
 from diffucore.models.clip_text import CLIPTextConfig, CLIPTextEncoder
 from diffucore.models.open_clip_text import OpenCLIPTextConfig, OpenCLIPTextEncoder
 from diffucore.models.unet import UNetConfig, UNetModel
+from diffucore.runtime import _stream_tensors
 
 
 def _tiny_unet():
@@ -160,6 +162,55 @@ def test_shared_in_proj_snapshotted_once(tmp_path):
     assert len(bundle._lora_state["base"]) == 1
     clear_loras(bundle)
     torch.testing.assert_close(in_proj, before)
+
+
+def _park(module):
+    """``parked_on_cpu``'s round trip: each tensor object gets new storage."""
+    for t in _stream_tensors(module):
+        t.data = t.data.clone()
+
+
+def _stage(module):
+    """``Module.to``'s round trip (offload staging): buffers become new objects."""
+    module._apply(torch.clone)
+
+
+@pytest.mark.parametrize("move", [_park, _stage])
+def test_clear_restores_after_the_weights_moved(tmp_path, move):
+    """Prompt enhance and offload staging move a model while its LoRA is fused.
+    The unfuse must reach the weights' new storage (plain, int8 and bigG's fused
+    q/k/v), or the old LoRA stays under the next one."""
+    bundle = _bundle(_tiny_unet(), _tiny_clip(), text_encoder_2=_tiny_bigg())
+    for p in bundle.text_encoder_2.parameters():    # some start as torch.empty (NaN != NaN)
+        torch.nn.init.normal_(p, std=0.02)
+    attn = bundle.text_encoder.text_model.encoder.layers[0].self_attn
+    attn.k_proj = Int8Linear.from_linear(attn.k_proj, group=64)
+    encoders = (bundle.text_encoder, bundle.text_encoder_2)
+    state = lambda: {(i, k): v.clone() for i, m in enumerate(encoders) for k, v in m.state_dict().items()}
+    changed = lambda ref: {k for k, v in state().items() if not torch.equal(v, ref[k])}
+
+    names = [_Q_PROJ, _Q_PROJ.replace("q_proj", "k_proj"), _Q_PROJ.replace("lora_te_", "lora_te2_")]
+    paths = [tmp_path / "a.safetensors", tmp_path / "b.safetensors"]
+    for seed, path in enumerate(paths):
+        gen = torch.Generator().manual_seed(seed)
+        save_file({f"{n}.lora_{d}.weight": torch.randn(*shape, generator=gen)
+                   for n in names for d, shape in (("down", (4, 64)), ("up", (64, 4)))}, str(path))
+    a, b = map(str, paths)
+    base = state()
+
+    assert apply_lora(bundle, a).applied == 3
+    assert len(changed(base)) == 4          # the int8 layer has a weight and a scale
+    for m in encoders:
+        move(m)
+    clear_loras(bundle)
+    assert changed(base) == set()
+
+    apply_lora(bundle, a)
+    for m in encoders:
+        move(m)
+    apply_lora(bundle, b)                   # stacked: the snapshot must stay the pristine one
+    clear_loras(bundle)
+    assert changed(base) == set()
 
 
 def test_remove_unknown_lora_raises(tmp_path):
