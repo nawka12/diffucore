@@ -216,6 +216,35 @@ def load_checkpoint(
     )
 
 
+def load_vae(path: str | None, spec: ModelSpec, policy: DevicePolicy, sd: dict | None = None):
+    """The VAE alone, for the split-file family of ``spec``, placed as a full load
+    places it. Assigning it to a loaded bundle's ``vae`` swaps the VAE without
+    touching the rest. ``sd`` is the file's state dict when already read."""
+    if sd is None and path is not None:
+        sd = load_state_dict(path, device="cpu")
+    arch = spec.architecture
+    if arch in ("anima", "krea2"):
+        vae = _build(QwenImageVAE)
+        if "decoder.conv_in.weight" in sd:
+            sd = convert_qwen2d_state_dict(sd, vae.state_dict())
+        vae.load_state_dict(sd, strict=True, assign=True)
+    else:
+        sd = _extract_component(sd, _FLUX_VAE_LEAF)
+        flux2 = sd is not None and "bn.running_mean" in sd
+        if arch == "moss_image" and not flux2:
+            raise ValueError(f"{path!r} is not a FLUX.2 VAE (no decoder or batch-norm statistics)")
+        if arch == "z_image" and (sd is None or flux2):
+            raise ValueError(f"{path!r} is not a FLUX.1 VAE (Z-Image uses the 16-channel FLUX.1 autoencoder)")
+        if sd is None:
+            raise ValueError("no VAE found (need it in `path` or `vae_path`)")
+        vae, sd = _build_flux_vae(sd, spec)
+        if arch == "z_image" and vae.config.z_channels != spec.latent_channels:
+            raise ValueError(f"the VAE has {vae.config.z_channels} latent channels but the DiT reads "
+                             f"{spec.latent_channels}; Z-Image needs the FLUX.1 VAE")
+    idle_target = policy.offload_device if policy.offload_idle else policy.device
+    return _place(vae, idle_target, policy.vae_dtype, sd).eval()
+
+
 # Anima DiT keys are bare (``net.*``) in a native export but under
 # ``model.diffusion_model.*`` in an all-in-one file; this leaf finds either.
 _ANIMA_DIT_LEAF = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
@@ -232,47 +261,8 @@ def _load_fused_gemm(stage, policy: DevicePolicy) -> None:
         stage(f"int8: fused GEMM unavailable ({why}); using cuBLAS + rescale")
 
 
-def load_anima_checkpoint(
-    dit_path: str,
-    vae_path: str,
-    te_path: str,
-    *,
-    device: str = "cpu",
-    dtype: torch.dtype = torch.float16,
-    policy: DevicePolicy | None = None,
-) -> ModelBundle:
-    """Load Anima's three files (DiT + Qwen-Image VAE + Qwen3 TE) into a
-    :class:`ModelBundle`. The VAE runs in ``policy.vae_dtype``, the DiT and text
-    encoder in ``dtype``. ``schedule`` is ``None``: flow models build their σ
-    schedule at sample time.
-    """
-    if policy is None:
-        policy = DevicePolicy(device=torch.device(device), compute_dtype=dtype)
-
-    # Per-stage progress, so a slow (or stuck) multi-GB load shows where it is.
-    _t0 = time.perf_counter()
-    def _stage(msg: str) -> None:
-        print(f"[load] (+{time.perf_counter() - _t0:.1f}s) {msg}", flush=True)
-
-    # Validate the DiT file is Anima before building the 2B-param module.
-    _stage("detecting architecture")
-    spec = detect_architecture(read_header(dit_path))
-    if spec.architecture != "anima":
-        raise ValueError(
-            f"{dit_path!r} is not an Anima checkpoint (detected {spec.architecture!r})"
-        )
-
-    idle_target = policy.offload_device if policy.offload_idle else policy.device
-    unet_target = policy.offload_device if policy.offload_unet else policy.device
-
-    _stage("loading VAE weights")
-    vae = _build(QwenImageVAE)
-    vae_sd = load_state_dict(vae_path, device="cpu")
-    if "decoder.conv_in.weight" in vae_sd:
-        vae_sd = convert_qwen2d_state_dict(vae_sd, vae.state_dict())
-    vae.load_state_dict(vae_sd, strict=True, assign=True)
-    vae = _place(vae, idle_target, policy.vae_dtype, vae_sd).eval()
-
+def _anima_text_encoder(te_path: str, policy: DevicePolicy, _stage=print):
+    """Anima's ``(text encoder, tokenizer)``, placed per ``policy``."""
     # Stock Anima uses Qwen3-0.6B; the experimental cosmos-qwen3.5 swap (4B, or
     # the raw 0.8B base) is a Qwen3.5 hybrid, identified by an SSM
     # ``linear_attn`` block. ``_extract_component`` strips any
@@ -289,8 +279,14 @@ def load_anima_checkpoint(
         _stage("loading text encoder (Qwen3) weights")
         text_encoder = _build(Qwen3TextEncoder)
         text_encoder.load_state_dict(te_sd, strict=True, assign=True)
+    idle_target = policy.offload_device if policy.offload_idle else policy.device
     text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
+    return text_encoder, AnimaTokenizer.qwen35() if is_qwen35 else AnimaTokenizer()
 
+
+def load_anima_dit(dit_path: str, policy: DevicePolicy, _stage=print) -> AnimaDiT:
+    """The Anima DiT alone, placed per ``policy`` (int8, streaming, attention
+    backend, fused glue, compile)."""
     # The DiT (with ``llm_adapter``) sits under ``net.*`` or
     # ``model.diffusion_model.*``.
     _stage("loading DiT weights (largest file)")
@@ -330,6 +326,7 @@ def load_anima_checkpoint(
                       num_blocks_per_group=policy.stream_blocks_per_group,
                       prefetch=policy.stream_prefetch)
     else:
+        unet_target = policy.offload_device if policy.offload_unet else policy.device
         backbone = _place(backbone, unet_target, policy.compute_dtype, sd_dit).eval()
 
     # "sdpa" (default) stamps nothing; the modules already use it.
@@ -344,9 +341,52 @@ def load_anima_checkpoint(
     if policy.compile:
         _stage("compiling backbone (torch.compile warmup, may take minutes)")
     backbone = maybe_compile_backbone(backbone, policy)
-    _stage("model ready")
+    return backbone
 
-    tokenizer = AnimaTokenizer.qwen35() if is_qwen35 else AnimaTokenizer()
+
+def load_anima_checkpoint(
+    dit_path: str,
+    vae_path: str,
+    te_path: str,
+    *,
+    device: str = "cpu",
+    dtype: torch.dtype = torch.float16,
+    policy: DevicePolicy | None = None,
+    keep: dict | None = None,
+) -> ModelBundle:
+    """Load Anima's three files (DiT + Qwen-Image VAE + Qwen3 TE) into a
+    :class:`ModelBundle`. The VAE runs in ``policy.vae_dtype``, the DiT and text
+    encoder in ``dtype``. ``schedule`` is ``None``: flow models build their σ
+    schedule at sample time.
+
+    ``keep`` reuses parts of an already loaded bundle, keyed by their
+    :class:`ModelBundle` field, instead of reading them again."""
+    keep = keep or {}
+    if policy is None:
+        policy = DevicePolicy(device=torch.device(device), compute_dtype=dtype)
+
+    # Per-stage progress, so a slow (or stuck) multi-GB load shows where it is.
+    _t0 = time.perf_counter()
+    def _stage(msg: str) -> None:
+        print(f"[load] (+{time.perf_counter() - _t0:.1f}s) {msg}", flush=True)
+
+    # Validate the DiT file is Anima before building the 2B-param module.
+    _stage("detecting architecture")
+    spec = detect_architecture(read_header(dit_path))
+    if spec.architecture != "anima":
+        raise ValueError(
+            f"{dit_path!r} is not an Anima checkpoint (detected {spec.architecture!r})"
+        )
+
+    _stage("loading VAE weights")
+    vae = keep["vae"] if "vae" in keep else load_vae(vae_path, spec, policy)
+
+    if "text_encoder" in keep:
+        text_encoder, tokenizer = keep["text_encoder"], keep["tokenizer"]
+    else:
+        text_encoder, tokenizer = _anima_text_encoder(te_path, policy, _stage)
+    backbone = keep["backbone"] if "backbone" in keep else load_anima_dit(dit_path, policy, _stage)
+    _stage("model ready")
 
     return ModelBundle(
         spec=spec,
@@ -533,10 +573,15 @@ def load_krea2_checkpoint(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     policy: DevicePolicy | None = None,
+    keep: dict | None = None,
 ) -> ModelBundle:
     """Load Krea 2 (DiT + Qwen3-VL-4B TE + Qwen-Image VAE). Raw and Turbo share
     weights layout and differ only in sampling, so ``variant`` ("raw" /
-    "turbo") is stamped on the spec; ``None`` reads it off the DiT filename."""
+    "turbo") is stamped on the spec; ``None`` reads it off the DiT filename.
+
+    ``keep`` reuses parts of an already loaded bundle, keyed by their
+    :class:`ModelBundle` field, instead of reading them again."""
+    keep = keep or {}
     if policy is None:
         policy = DevicePolicy(device=torch.device(device), compute_dtype=dtype)
     _t0 = time.perf_counter()
@@ -557,36 +602,35 @@ def load_krea2_checkpoint(
     spec = replace(spec, variant=variant)
 
     idle_target = policy.offload_device if policy.offload_idle else policy.device
-    masters = _krea2_masters(policy, *_krea2_dit_files(dit_path), te_path) if policy.offload_idle else "pinned"
+    files = [*(() if "backbone" in keep else _krea2_dit_files(dit_path)),
+             *(() if "text_encoder" in keep else (te_path,))]
+    masters = _krea2_masters(policy, *files) if policy.offload_idle else "pinned"
 
     _stage("loading VAE weights")
-    vae = _build(QwenImageVAE)
-    vae_sd = load_state_dict(vae_path, device="cpu")
-    if "decoder.conv_in.weight" in vae_sd:
-        vae_sd = convert_qwen2d_state_dict(vae_sd, vae.state_dict())
-    vae.load_state_dict(vae_sd, strict=True, assign=True)
-    vae = _place(vae, idle_target, policy.vae_dtype, vae_sd).eval()
+    vae = keep["vae"] if "vae" in keep else load_vae(vae_path, spec, policy)
 
-    _stage("loading text encoder (Qwen3-VL-4B language model) weights")
-    te_file_sd = load_state_dict(te_path, device="cpu")
-    te_sd_keys = list(te_file_sd)
-    text_encoder, te_sd = _krea2_text_encoder(te_file_sd)
-    if masters == "file" and policy.device.type == "cuda":
-        _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
-        layers = text_encoder.model.layers
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
-        stream_layers(layers, policy.device, policy.compute_dtype)
-    elif masters == "file":
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+    if "text_encoder" in keep:
+        text_encoder = keep["text_encoder"]
     else:
-        text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
+        _stage("loading text encoder (Qwen3-VL-4B language model) weights")
+        te_file_sd = load_state_dict(te_path, device="cpu")
+        if not any("visual." in k or "language_model." in k for k in te_file_sd):
+            _stage("warning: the text encoder file has no Qwen3-VL markers; Krea 2 expects Qwen3-VL-4B")
+        text_encoder, te_sd = _krea2_text_encoder(te_file_sd)
+        if masters == "file" and policy.device.type == "cuda":
+            _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
+            layers = text_encoder.model.layers
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
+            stream_layers(layers, policy.device, policy.compute_dtype)
+        elif masters == "file":
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+        else:
+            text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
 
-    backbone = load_krea2_dit(dit_path, policy, _stage, variant, masters)
+    backbone = keep["backbone"] if "backbone" in keep else load_krea2_dit(dit_path, policy, _stage, variant, masters)
     if text_encoder.cfg.hidden_size != backbone.cfg.txtdim:
         raise ValueError(f"the text encoder is {text_encoder.cfg.hidden_size} wide but the DiT reads "
                          f"{backbone.cfg.txtdim}; Krea 2 needs Qwen3-VL-4B")
-    if not any("visual." in k or "language_model." in k for k in te_sd_keys):
-        _stage("warning: the text encoder file has no Qwen3-VL markers; Krea 2 expects Qwen3-VL-4B")
     _stage("model ready")
 
     return ModelBundle(
@@ -753,9 +797,14 @@ def load_moss_checkpoint(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     policy: DevicePolicy | None = None,
+    keep: dict | None = None,
 ) -> ModelBundle:
     """Load MOSS-Image (DiT + Qwen3.5-9B TE + FLUX.2 VAE, the small or full
-    decoder). Base and SFT are the same network, so there is no variant."""
+    decoder). Base and SFT are the same network, so there is no variant.
+
+    ``keep`` reuses parts of an already loaded bundle, keyed by their
+    :class:`ModelBundle` field, instead of reading them again."""
+    keep = keep or {}
     if policy is None:
         policy = DevicePolicy(device=torch.device(device), compute_dtype=dtype)
     _t0 = time.perf_counter()
@@ -776,28 +825,29 @@ def load_moss_checkpoint(
                          f"MOSS-Image needs Qwen3.5-9B")
 
     idle_target = policy.offload_device if policy.offload_idle else policy.device
-    masters = _krea2_masters(policy, *dit_files, *_moss_te_files(te_path)) if policy.offload_idle else "pinned"
+    files = [*(() if "backbone" in keep else dit_files),
+             *(() if "text_encoder" in keep else _moss_te_files(te_path))]
+    masters = _krea2_masters(policy, *files) if policy.offload_idle else "pinned"
 
     _stage("loading VAE weights")
-    vae_sub = _extract_component(load_state_dict(vae_path, device="cpu"), _FLUX_VAE_LEAF)
-    if vae_sub is None or "bn.running_mean" not in vae_sub:
-        raise ValueError(f"{vae_path!r} is not a FLUX.2 VAE (no decoder or batch-norm statistics)")
-    vae, vae_sub = _build_flux_vae(vae_sub, spec)
-    vae = _place(vae, idle_target, policy.vae_dtype, vae_sub).eval()
+    vae = keep["vae"] if "vae" in keep else load_vae(vae_path, spec, policy)
 
-    _stage("loading text encoder (Qwen3.5-9B language model) weights")
-    text_encoder, te_sd = _moss_text_encoder(te_path, te_prefix, policy, _stage)
-    if masters == "file" and policy.device.type == "cuda":
-        _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
-        layers = text_encoder.layers
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
-        stream_layers(layers, policy.device, policy.compute_dtype)
-    elif masters == "file":
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+    if "text_encoder" in keep:
+        text_encoder = keep["text_encoder"]
     else:
-        text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
+        _stage("loading text encoder (Qwen3.5-9B language model) weights")
+        text_encoder, te_sd = _moss_text_encoder(te_path, te_prefix, policy, _stage)
+        if masters == "file" and policy.device.type == "cuda":
+            _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
+            layers = text_encoder.layers
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
+            stream_layers(layers, policy.device, policy.compute_dtype)
+        elif masters == "file":
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+        else:
+            text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
 
-    backbone = load_moss_dit(dit_path, policy, _stage, masters)
+    backbone = keep["backbone"] if "backbone" in keep else load_moss_dit(dit_path, policy, _stage, masters)
     _stage("model ready")
 
     return ModelBundle(
@@ -939,10 +989,15 @@ def load_zimage_checkpoint(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     policy: DevicePolicy | None = None,
+    keep: dict | None = None,
 ) -> ModelBundle:
     """Load Z-Image (DiT + Qwen3-4B TE + FLUX.1 VAE). Turbo and Base share the
     weight layout and differ only in sampling, so ``variant`` ("turbo" /
-    "base") is stamped on the spec; ``None`` reads it off the DiT filename."""
+    "base") is stamped on the spec; ``None`` reads it off the DiT filename.
+
+    ``keep`` reuses parts of an already loaded bundle, keyed by their
+    :class:`ModelBundle` field, instead of reading them again."""
+    keep = keep or {}
     if policy is None:
         policy = DevicePolicy(device=torch.device(device), compute_dtype=dtype)
     _t0 = time.perf_counter()
@@ -960,35 +1015,32 @@ def load_zimage_checkpoint(
     spec = replace(spec, variant=_zimage_variant(dit_path, variant))
 
     idle_target = policy.offload_device if policy.offload_idle else policy.device
-    te_files = _krea2_dit_files(te_path, "text_encoder")
-    masters = _krea2_masters(policy, *dit_files, *te_files) if policy.offload_idle else "pinned"
+    files = [*(() if "backbone" in keep else dit_files),
+             *(() if "text_encoder" in keep else _krea2_dit_files(te_path, "text_encoder"))]
+    masters = _krea2_masters(policy, *files) if policy.offload_idle else "pinned"
 
     _stage("loading VAE weights")
-    vae_sub = _extract_component(load_state_dict(vae_path, device="cpu"), _FLUX_VAE_LEAF)
-    if vae_sub is None or "bn.running_mean" in vae_sub:
-        raise ValueError(f"{vae_path!r} is not a FLUX.1 VAE (Z-Image uses the 16-channel FLUX.1 autoencoder)")
-    vae, vae_sub = _build_flux_vae(vae_sub, spec)
-    if vae.config.z_channels != spec.latent_channels:
-        raise ValueError(f"the VAE has {vae.config.z_channels} latent channels but the DiT reads "
-                         f"{spec.latent_channels}; Z-Image needs the FLUX.1 VAE")
-    vae = _place(vae, idle_target, policy.vae_dtype, vae_sub).eval()
+    vae = keep["vae"] if "vae" in keep else load_vae(vae_path, spec, policy)
 
-    _stage("loading text encoder (Qwen3-4B) weights")
-    text_encoder, te_sd = _zimage_text_encoder(te_path)
-    if text_encoder.cfg.hidden_size != spec.context_dim:
-        raise ValueError(f"the text encoder is {text_encoder.cfg.hidden_size} wide but the DiT reads "
-                         f"{spec.context_dim}; Z-Image needs Qwen3-4B")
-    if masters == "file" and policy.device.type == "cuda":
-        _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
-        layers = text_encoder.model.layers
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
-        stream_layers(layers, policy.device, policy.compute_dtype)
-    elif masters == "file":
-        text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+    if "text_encoder" in keep:
+        text_encoder = keep["text_encoder"]
     else:
-        text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
+        _stage("loading text encoder (Qwen3-4B) weights")
+        text_encoder, te_sd = _zimage_text_encoder(te_path)
+        if text_encoder.cfg.hidden_size != spec.context_dim:
+            raise ValueError(f"the text encoder is {text_encoder.cfg.hidden_size} wide but the DiT reads "
+                             f"{spec.context_dim}; Z-Image needs Qwen3-4B")
+        if masters == "file" and policy.device.type == "cuda":
+            _stage("text encoder parked on the file's mmap, layers streamed (low RAM)")
+            layers = text_encoder.model.layers
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype, exclude=(layers,))
+            stream_layers(layers, policy.device, policy.compute_dtype)
+        elif masters == "file":
+            text_encoder = file_backed(text_encoder.eval(), policy.compute_dtype)
+        else:
+            text_encoder = _place(text_encoder, idle_target, policy.compute_dtype, te_sd).eval()
 
-    backbone = load_zimage_dit(dit_path, policy, _stage, masters)
+    backbone = keep["backbone"] if "backbone" in keep else load_zimage_dit(dit_path, policy, _stage, masters)
     _stage("model ready")
 
     return ModelBundle(
@@ -1181,6 +1233,7 @@ def load_flux_checkpoint(
     device: str = "cpu",
     dtype: torch.dtype = torch.float16,
     policy: DevicePolicy | None = None,
+    keep: dict | None = None,
 ) -> ModelBundle:
     """Load FLUX.1 or FLUX.2 into a :class:`ModelBundle`.
 
@@ -1189,7 +1242,10 @@ def load_flux_checkpoint(
     transformer + VAE + Qwen3 or Mistral-3 (Mistral also needs a
     ``tokenizer.json``: ``mistral_tokenizer_path`` or a sidecar). The VAE runs
     in ``policy.vae_dtype``; ``schedule`` is ``None``.
-    """
+
+    ``keep`` reuses parts of an already loaded bundle, keyed by their
+    :class:`ModelBundle` field, instead of reading them again."""
+    keep = keep or {}
     if path is None and transformer_path is None:
         raise ValueError("provide an all-in-one `path` or at least `transformer_path`")
     if policy is None:
@@ -1215,39 +1271,44 @@ def load_flux_checkpoint(
     idle_target = policy.offload_device if policy.offload_idle else policy.device
     unet_target = policy.offload_device if policy.offload_unet else policy.device
 
-    # ---- transformer: family constants from _flux_arch, widths from shapes
-    dit_sub = _extract_component(dit_sd_full, _FLUX_DIT_LEAF)
-    hidden = dit_sub["img_in.weight"].shape[0]
-    arch_params = _flux_arch(spec.architecture)
-    flux_cfg = FluxConfig.from_state_dict(
-        dit_sub, num_heads=hidden // sum(arch_params["axes_dim"]), **arch_params
-    )
-    backbone = _build(Flux, flux_cfg)
-    _load_no_missing(backbone, dit_sub)
-    if policy.offload_stream:
-        # Keep the small modules resident and stream the blocks.
-        backbone = _place(backbone, policy.offload_device, policy.compute_dtype, dit_sub).eval()
-        stream_blocks(backbone, ("double_blocks", "single_blocks"),
-                      policy.device, policy.offload_device,
-                      num_blocks_per_group=policy.stream_blocks_per_group,
-                      prefetch=policy.stream_prefetch)
+    if keep and keep["spec"].architecture != spec.architecture:
+        keep = {}
+
+    if "backbone" in keep:
+        backbone = keep["backbone"]
     else:
-        backbone = _place(backbone, unet_target, policy.compute_dtype, dit_sub).eval()
-    # "sdpa" stamps nothing; the modules already use it.
-    attn_backend = resolve_attention_backend(policy)
-    if attn_backend != "sdpa":
-        set_attention_backend(backbone, attn_backend)
-    backbone = maybe_compile_backbone(backbone, policy)
+        # ---- transformer: family constants from _flux_arch, widths from shapes
+        dit_sub = _extract_component(dit_sd_full, _FLUX_DIT_LEAF)
+        hidden = dit_sub["img_in.weight"].shape[0]
+        arch_params = _flux_arch(spec.architecture)
+        flux_cfg = FluxConfig.from_state_dict(
+            dit_sub, num_heads=hidden // sum(arch_params["axes_dim"]), **arch_params
+        )
+        backbone = _build(Flux, flux_cfg)
+        _load_no_missing(backbone, dit_sub)
+        if policy.offload_stream:
+            # Keep the small modules resident and stream the blocks.
+            backbone = _place(backbone, policy.offload_device, policy.compute_dtype, dit_sub).eval()
+            stream_blocks(backbone, ("double_blocks", "single_blocks"),
+                          policy.device, policy.offload_device,
+                          num_blocks_per_group=policy.stream_blocks_per_group,
+                          prefetch=policy.stream_prefetch)
+        else:
+            backbone = _place(backbone, unet_target, policy.compute_dtype, dit_sub).eval()
+        # "sdpa" stamps nothing; the modules already use it.
+        attn_backend = resolve_attention_backend(policy)
+        if attn_backend != "sdpa":
+            set_attention_backend(backbone, attn_backend)
+        backbone = maybe_compile_backbone(backbone, policy)
 
     # ---- VAE: config inferred from the weights, scale/shift from the spec.
-    vae_sub = _extract_component(source(vae_path), _FLUX_VAE_LEAF)
-    if vae_sub is None:
-        raise ValueError("no VAE found (need it in `path` or `vae_path`)")
-    vae, vae_sub = _build_flux_vae(vae_sub, spec)
-    vae = _place(vae, idle_target, policy.vae_dtype, vae_sub).eval()
+    vae = keep["vae"] if "vae" in keep else load_vae(vae_path, spec, policy, source(vae_path))
 
     # ---- text encoder(s)
-    if spec.architecture == "flux1":
+    if "text_encoder" in keep:
+        text_encoder, text_encoder_2 = keep["text_encoder"], keep["text_encoder_2"]
+        tokenizer = keep["tokenizer"]
+    elif spec.architecture == "flux1":
         t5_sub = _extract_component(source(t5_path), _FLUX_T5_LEAF)
         if t5_sub is None:
             raise ValueError("FLUX.1 needs a T5-XXL encoder (in `path` or `t5_path`)")
@@ -1295,5 +1356,5 @@ def load_flux_checkpoint(
 
 
 __all__ = [
-    "ModelBundle", "load_checkpoint", "load_anima_checkpoint", "load_flux_checkpoint",
+    "ModelBundle", "load_checkpoint", "load_anima_checkpoint", "load_flux_checkpoint", "load_vae",
 ]

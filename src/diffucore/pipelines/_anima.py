@@ -38,7 +38,7 @@ from ..sampling import (
     validate_sigma_window,
     validate_slg,
 )
-from ..sampling.samplers import ONSET_SIGMA, REWARD_SAMPLERS, reward_score_index
+from ..sampling.samplers import ONSET_SIGMA, REWARD_SAMPLERS, best_particle, reward_score_index
 
 # Samplers Anima can drive through a CONST x0 denoiser closure; the stochastic,
 # flow-aware ones also take ``model_type``/``shift``.
@@ -350,12 +350,13 @@ def _dpmpp_2m_lookahead(denoise, x: torch.Tensor, sigma: float, evals: int, shif
 
 def _reward_score_fn(model: "ModelBundle", reward_fn, cond_ctx, uncond_ctx, cfg_scale: float,
                      cfg_lo: float, cfg_hi: float, shift: float, tick: Callable[[], None],
-                     evals: int = _REWARD_LOOKAHEAD_EVALS):
+                     evals: int = _REWARD_LOOKAHEAD_EVALS, looks: "list | None" = None):
     """``score_fn(x, sigma)`` for the reward samplers (:data:`~diffucore.sampling.samplers.REWARD_SAMPLERS`):
     a cheap look at where particle ``x`` is heading. An ``evals``-call deterministic DPM++(2M)
     lookahead to x0 with every call at half res (same CFG band, no SLG, no TeaCache), the
     x0 2x average-pooled, VAE-decoded and handed to ``reward_fn`` (``[B, 3, H, W]`` in
-    [-1, 1] to ``Tensor[B]``). ``tick`` runs before each model call (cancel point)."""
+    [-1, 1] to ``Tensor[B]``). ``tick`` runs before each model call (cancel point). ``looks``
+    collects the pooled latents on the CPU, for :func:`anima_reward_pick`."""
     policy = model.policy
     dtype = policy.compute_dtype
     backbone = model.backbone
@@ -373,11 +374,37 @@ def _reward_score_fn(model: "ModelBundle", reward_fn, cond_ctx, uncond_ctx, cfg_
     def score_fn(x, sigma):
         x0 = _dpmpp_2m_lookahead(denoise, x.float(), sigma, evals, shift)
         z = F.avg_pool2d(x0, 2)
-        with torch.no_grad():
-            image, _ = vae_decode_safe(model.vae, model.vae.process_out(z.to(policy.vae_dtype)), policy)
-        return float(reward_fn(image.float())[0])
+        if looks is not None:
+            looks.append(z.cpu())
+        return _score_look(model, z, reward_fn)
 
     return score_fn
+
+
+def _score_look(model: "ModelBundle", z: torch.Tensor, reward_fn) -> float:
+    """``reward_fn`` on one lookahead latent, decoded with the model's VAE."""
+    policy = model.policy
+    with torch.no_grad():
+        image, _ = vae_decode_safe(model.vae, model.vae.process_out(z.to(policy.vae_dtype)), policy)
+    return float(reward_fn(image.float())[0])
+
+
+def anima_reward_pick(model: "ModelBundle", looks: "list[torch.Tensor]", reward_fn) -> int:
+    """The particle a reward run would finish on the model's current VAE, from the lookahead
+    latents of an earlier run (``PipelineInfo.reward["looks"]``). When it is still that
+    run's pick, its latent is also what a new run would sample."""
+    policy = model.policy
+    with (perf_context(policy), staged([model.vae], policy.device, policy.offload_idle),
+          torch.inference_mode()):
+        return best_particle([_score_look(model, z.to(policy.device), reward_fn) for z in looks])
+
+
+def _decode(model: "ModelBundle", x: torch.Tensor):
+    policy = model.policy
+    with torch.no_grad(), staged([model.vae], policy.device, policy.offload_idle):
+        z = model.vae.process_out(x.to(policy.vae_dtype))
+        image, decode_mode = vae_decode_safe(model.vae, z, policy)
+    return _to_pil(image), decode_mode
 
 
 def _counting(callback, counter: list):
@@ -818,10 +845,11 @@ def anima_text_to_image(
                     reward_info = kwargs["info"] = {}
                     if i_score is not None:
                         total += (REWARD_SAMPLERS[sampler] - 1) * i_score
+                        reward_info["looks"] = []
                         kwargs["score_fn"] = _reward_score_fn(
                             model, reward_fn, cond_ctx, uncond_ctx, cfg_scale, cfg_lo, cfg_hi, sched_shift,
                             lambda: progress_callback(done[0], total) if progress_callback else None,
-                            reward_evals)
+                            reward_evals, reward_info["looks"])
                         kwargs["particle_state"] = (forecast.snapshot, forecast.restore)
                 with _step_progress(total, progress_callback, preview_callback) as on_step:
                     if "score_fn" in kwargs:
@@ -833,11 +861,9 @@ def anima_text_to_image(
 
         # 5. process_out then decode, tiled when requested or when free VRAM
         # can't host an untiled decode.
-        with torch.no_grad(), staged([model.vae], device, policy.offload_idle):
-            z = model.vae.process_out(x.to(policy.vae_dtype))
-            image, decode_mode = vae_decode_safe(model.vae, z, policy)
-        image = _to_pil(image)
-        info = PipelineInfo(vae_decode_mode=decode_mode, reward=reward_info or None, rsi=rsi_info)
+        image, decode_mode = _decode(model, x)
+        info = PipelineInfo(vae_decode_mode=decode_mode, reward=reward_info or None, rsi=rsi_info,
+                            latent=x.cpu() if reference_image is None else None)
         return (image, info) if return_info else image
 
 

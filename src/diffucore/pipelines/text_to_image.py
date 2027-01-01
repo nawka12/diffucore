@@ -11,6 +11,7 @@ from PIL import Image
 
 from ..runtime import perf_context
 from ..sampling import EwmaForecaster
+from . import _anima, _flux, _krea2, _moss, _zimage
 from ._anima import anima_text_to_image, _ANIMA_SCHEDULERS
 from ._flux import flux_text_to_image, _FLUX_SCHEDULERS
 from ._krea2 import krea2_text_to_image, _KREA2_SCHEDULERS
@@ -20,6 +21,21 @@ from ._base import PipelineInfo, _Pipeline
 
 if TYPE_CHECKING:  # avoid importing the bundle (and torch-heavy models) eagerly
     from ..bundle import ModelBundle
+
+
+_DECODERS = {"anima": _anima._decode, "krea2": _krea2._decode, "moss_image": _moss._decode,
+             "z_image": _zimage._decode, "flux1": _flux._decode, "flux2": _flux._decode}
+
+
+def decode_latent(model: "ModelBundle", latent: torch.Tensor) -> tuple[Image.Image, str]:
+    """``(image, decode mode)`` of a text-to-image run's ``PipelineInfo.latent``, decoded
+    with the model's current VAE: what the whole run gives on that VAE, without sampling."""
+    pipe = _Pipeline(model)
+    policy = pipe._policy()
+    with perf_context(policy):
+        x = latent.to(policy.device)
+        decode = _DECODERS.get(model.spec.architecture)
+        return decode(model, x) if decode else pipe._decode(x, policy, None, None)
 
 
 class TextToImage(_Pipeline):
@@ -230,5 +246,5 @@ class TextToImage(_Pipeline):
                               generator=generator if seed is not None else None)
             forecast.report()
             image, vae_decode_mode = self._decode(x0, policy, width, height)
-            info = PipelineInfo(vae_decode_mode=vae_decode_mode)
+            info = PipelineInfo(vae_decode_mode=vae_decode_mode, latent=x0.cpu())
             return (image, info) if return_info else image

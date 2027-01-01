@@ -251,7 +251,7 @@ def zimage_text_to_image(
                     need_uncond=need_uncond, progress_callback=progress_callback,
                     preview_callback=preview_callback, forecast=forecast)
         image, decode_mode = _decode(model, x)
-        info = PipelineInfo(vae_decode_mode=decode_mode)
+        info = PipelineInfo(vae_decode_mode=decode_mode, latent=x.cpu())
         return (image, info) if return_info else image
 
 

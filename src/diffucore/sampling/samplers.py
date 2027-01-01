@@ -1536,6 +1536,12 @@ def reward_score_index(sigmas: torch.Tensor, score_sigma: float = REWARD_SCORE_S
     return None
 
 
+def best_particle(scores: list[float]) -> int:
+    """The particle a reward run finishes: the best score (NaN counts as the worst),
+    the lowest index on a tie."""
+    return max(range(len(scores)), key=lambda j: (scores[j] if scores[j] == scores[j] else -math.inf, -j))
+
+
 def _best_of_k(
     x: torch.Tensor,
     sigmas: torch.Tensor,
@@ -1573,7 +1579,7 @@ def _best_of_k(
         score = float(score_fn(state.x, sigma_score))
         states.append(state)
         scores.append(score if score == score else -math.inf)
-    pick = max(range(k), key=lambda j: (scores[j], -j))
+    pick = best_particle(scores)
     if info is not None:
         info.update(k=k, pick=pick, scores=list(scores), score_step=i_score, score_sigma=sigma_score)
     winner = states[pick]

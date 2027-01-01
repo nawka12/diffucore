@@ -78,8 +78,11 @@ class PipelineInfo:
     """Runtime details produced during generation."""
 
     vae_decode_mode: str = "unknown"
-    reward: "dict | None" = None   # cogent3_reward pick: k, pick, scores, score_step, score_sigma
+    reward: "dict | None" = None   # cogent3_reward pick: k, pick, scores, score_step, score_sigma, looks
     rsi: "dict | None" = None      # rsi gain/c stats: c_min, c_max, c_mean, g, steps
+    # t2i: the finished latent on the CPU, for ``decode_latent`` after a VAE swap. ``None``
+    # when the VAE also fed the sampling (a reference image), so a new VAE needs a new run.
+    latent: "torch.Tensor | None" = None
 
 
 def img2img_start(steps: int, strength: float) -> int:

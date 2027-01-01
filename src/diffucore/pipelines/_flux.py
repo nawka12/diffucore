@@ -201,6 +201,21 @@ def _to_pil(img: torch.Tensor) -> Image.Image:
 
 
 @torch.no_grad()
+def _decode(model: "ModelBundle", x: torch.Tensor):
+    """Unpatchified latent -> image. FLUX.2 first undoes the latent batch norm and
+    the 2×2 pixel-shuffle back to the VAE's 32-ch latent."""
+    policy = model.policy
+    with torch.no_grad(), staged([model.vae], policy.device, policy.offload_idle):
+        if model.spec.architecture == "flux2":
+            if getattr(model.vae, "flux2_latent_mean", None) is not None:
+                mean = model.vae.flux2_latent_mean.to(x.device, x.dtype)
+                std = model.vae.flux2_latent_std.to(x.device, x.dtype)
+                x = x * std + mean
+            x = _flux2_unpatchify_latents(x)
+        image, decode_mode = vae_decode_safe(model.vae, x.to(policy.vae_dtype), policy)
+    return _to_pil(image), decode_mode
+
+
 def _encode_text(model: "ModelBundle", prompt: str, device, dtype):
     """``(context, pooled)`` for one prompt; FLUX.2 has no pooled vector."""
     tok = model.tokenizer
@@ -387,19 +402,10 @@ def flux_text_to_image(
 
         x = _unpatchify(x.to(dtype), h_lat, w_lat, patch)
 
-        # 5. decode. FLUX.2 first undoes the latent batch norm and the 2×2
-        # pixel-shuffle back to the VAE's 32-ch latent.
-        with torch.no_grad(), staged([model.vae], device, policy.offload_idle):
-            if arch == "flux2":
-                if getattr(model.vae, "flux2_latent_mean", None) is not None:
-                    mean = model.vae.flux2_latent_mean.to(x.device, x.dtype)
-                    std = model.vae.flux2_latent_std.to(x.device, x.dtype)
-                    x = x * std + mean
-                x = _flux2_unpatchify_latents(x)
-            latent = x.to(policy.vae_dtype)
-            image, decode_mode = vae_decode_safe(model.vae, latent, policy)
-        image = _to_pil(image)
-        info = PipelineInfo(vae_decode_mode=decode_mode)
+        # 5. decode
+        image, decode_mode = _decode(model, x)
+        info = PipelineInfo(vae_decode_mode=decode_mode,
+                            latent=x.cpu() if reference_images is None else None)
         return (image, info) if return_info else image
 
 
@@ -571,16 +577,7 @@ def flux_img2img(
         x = _unpatchify(x.to(dtype), h_lat, w_lat, patch)
 
         # 5. decode (same bridge as t2i)
-        with torch.no_grad(), staged([model.vae], device, policy.offload_idle):
-            if arch == "flux2":
-                if getattr(model.vae, "flux2_latent_mean", None) is not None:
-                    mean = model.vae.flux2_latent_mean.to(x.device, x.dtype)
-                    std = model.vae.flux2_latent_std.to(x.device, x.dtype)
-                    x = x * std + mean
-                x = _flux2_unpatchify_latents(x)
-            latent = x.to(policy.vae_dtype)
-            image, decode_mode = vae_decode_safe(model.vae, latent, policy)
-        image = _to_pil(image)
+        image, decode_mode = _decode(model, x)
 
         # inpaint: paste the original pixels back into the keep region
         if mask_image is not None:
