@@ -46,6 +46,7 @@ import torch.nn.functional as F
 from .loading import load_state_dict, read_metadata
 from .models._int8 import Int8Linear, lora_seed
 from .models.krea2_dit import from_diffusers_name
+from .runtime import _readahead
 
 _CPU = torch.device("cpu")
 
@@ -143,10 +144,16 @@ def clear_loras(bundle) -> None:
     state["stack"].clear()
 
 
+def _read(path: str) -> dict[str, torch.Tensor]:
+    sd = load_state_dict(path, device="cpu")
+    _readahead(sd.values())
+    return sd
+
+
 def _fuse(path: str, multiplier: float, targets, base, anima_depth: int | None = None) -> LoraReport:
     """Add the LoRA's scaled deltas into ``targets``, snapshotting each weight
     into ``base`` before its first modification."""
-    groups = _group(load_state_dict(path, device="cpu"))
+    groups = _group(_read(path))
     remapped = False
     if anima_depth in _ANIMA_INSERTED_BLOCKS:
         groups, remapped = _remap_anima_blocks(groups, anima_depth)
@@ -400,7 +407,7 @@ def _krea2_attach(bundle, path: str, multiplier: float):
     dtype = policy.compute_dtype if policy is not None else torch.float32
     targets = _krea2_targets(_eager(bundle.backbone))
     handles, unmatched = [], []
-    for name, factors in _group(load_state_dict(path, device="cpu")).items():
+    for name, factors in _group(_read(path)).items():
         key = name
         if key.startswith("transformer."):
             key = "diffusion_model." + from_diffusers_name(key[len("transformer."):])
@@ -476,7 +483,7 @@ def _moss_attach(bundle, path: str, multiplier: float, targets_of=_moss_targets,
     device = policy.device if policy is not None else _CPU
     dtype = policy.compute_dtype if policy is not None else torch.float32
     targets = targets_of(_eager(bundle.backbone))
-    state_dict = load_state_dict(path, device="cpu")
+    state_dict = _read(path)
     file_alpha = _moss_metadata_alpha(path)
     unmatched = [k for k in state_dict
                  if not any(k.endswith(suffix) for suffix, _ in _SUFFIXES)]

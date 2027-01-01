@@ -46,8 +46,8 @@ from .models.z_image_dit import from_diffusers as zimage_from_diffusers
 from .models.z_image_dit import int8_layer_names as zimage_int8_layer_names
 from .models.unet import sdxl_unet_config
 from .models.vae import convert_diffusers_vae_state_dict
-from .runtime import (DevicePolicy, file_backed, maybe_compile_backbone, stream_blocks, stream_layers,
-                      to_channels_last)
+from .runtime import (DevicePolicy, _readahead, file_backed, maybe_compile_backbone, stream_blocks,
+                      stream_layers, to_channels_last)
 from .sampling import DiscreteSchedule, make_betas
 
 # On-disk prefixes. SDXL keeps CLIP-L under embedders.0 and OpenCLIP bigG under
@@ -98,7 +98,9 @@ def _place(module, device, dtype, source):
     """``module.to(device, dtype)``. Adopted tensors still live in the
     checkpoint's mmap; any the move leaves in place (CPU, same dtype) are
     copied, so a loaded model never aliases the file."""
-    module = module.to(device, dtype)
+    for m in reversed(list(module.modules())):      # children first: each reads just before its own copy
+        _readahead(itertools.chain(m.parameters(recurse=False), m.buffers(recurse=False)))
+        m.to(device, dtype)
     mapped = {t.untyped_storage().data_ptr() for t in source.values()}
     for t in itertools.chain(module.parameters(), module.buffers()):
         if t.untyped_storage().data_ptr() in mapped:

@@ -34,6 +34,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..runtime import _readahead
+
 try:
     import triton
     import triton.language as tl
@@ -499,6 +501,7 @@ def quantize_linears(model: nn.Module, names, device) -> int:
     for name in names:
         parent, attr = _parent(model, name)
         lin = getattr(parent, attr)
+        _readahead((lin.weight,))
         setattr(parent, attr, Int8Linear.from_linear(lin, GROUP, device).to(lin.weight.device))
     return len(names)
 

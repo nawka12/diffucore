@@ -154,3 +154,34 @@ def test_detect_anima_from_real_header():
     assert spec.prediction == "flow"
     assert spec.latent_channels == 16
     assert spec.context_dim == 1024
+
+
+@pytest.mark.parametrize("kind", ["place", "int8", "lora"])
+def test_every_weight_is_read_ahead_before_it_is_copied(tmp_path, monkeypatch, kind):
+    """A partly cached file otherwise loads one 4 KB page per fault: 54 s instead of 6 s for Anima."""
+    from safetensors.torch import save_file
+    from torch import nn
+    from diffucore import bundle, lora
+    from diffucore.loading import load_state_dict
+    from diffucore.models import _int8
+
+    net = nn.Sequential(nn.Linear(256, 8, bias=False), nn.Sequential(nn.Linear(256, 8, bias=False), nn.LayerNorm(8)))
+    path = str(tmp_path / "w.safetensors")
+    save_file(net.state_dict(), path)
+    queued = []
+    record = lambda tensors: queued.extend(t.data_ptr() for t in tensors)
+    for module in (bundle, _int8, lora):
+        monkeypatch.setattr(module, "_readahead", record)
+    if kind == "lora":
+        sd = lora._read(path)
+        assert queued == [t.data_ptr() for t in sd.values()]
+        return
+    sd = load_state_dict(path)
+    net.load_state_dict(sd, assign=True)
+    if kind == "int8":
+        _int8.quantize_linears(net, ["0", "1.0"], None)
+        assert queued == [sd["0.weight"].data_ptr(), sd["1.0.weight"].data_ptr()]
+    else:
+        want = {t.data_ptr() for t in sd.values()}
+        bundle._place(net, torch.device("cpu"), torch.float16, sd)
+        assert want <= set(queued) and all(p.dtype == torch.float16 for p in net.parameters())
